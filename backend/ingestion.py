@@ -1,7 +1,7 @@
 from pathlib import Path
 from collections import Counter
 
-from document_loader import load_pdf
+# from document_loader import load_pdf
 from docx_loader import load_docx
 from email_loader import load_emails
 from attachment_loader import load_email_attachments
@@ -107,11 +107,11 @@ def ingest_dataset(
     # 1. PDF DOCUMENTS
     # -------------------------------------------------
 
-    for path in sorted(documents_dir.glob("*.pdf")):
+    # for path in sorted(documents_dir.glob("*.pdf")):
 
-        records = load_pdf(path)
+    #     records = load_pdf(path)
 
-        add_records("PDF", records, [path])
+    #     add_records("PDF", records, [path])
 
     # -------------------------------------------------
     # 2. DOCX DOCUMENTS
