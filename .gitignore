@@ -1,0 +1,16 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+node_modules/
+dist/
+build/
+chroma_db/
+vector_store/
+.pytest_cache/
+mwi_dataset/
+data/
+*.db
+*.sqlite
+*.sqlite3
