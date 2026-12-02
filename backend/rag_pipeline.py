@@ -1,4 +1,3 @@
-
 import json
 import re
 
@@ -745,6 +744,13 @@ Write a clear and structured investigation answer.
         max_output_tokens=1800
     )
 
+    # Return only citations actually mentioned in the answer
+    used_citations = [
+        citation
+        for citation in all_citations
+        if citation in answer
+    ]
+
     # ---------------------------------------------
     # STEP 7: RETURN RESULT
     # ---------------------------------------------
@@ -752,7 +758,7 @@ Write a clear and structured investigation answer.
     return {
         "question": question,
         "answer": answer,
-        "citations": all_citations,
+        "citations": used_citations,
         "document_results": len(document_results),
         "sql_results": len(sql_results),
         "sql_error": sql_error
