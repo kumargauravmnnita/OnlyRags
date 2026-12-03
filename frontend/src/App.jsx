@@ -25,17 +25,33 @@ import {
   Clock,
   Trash2,
   RefreshCw,
+  Bookmark,
+  History,
+  Filter,
+  X,
 } from "lucide-react";
 
+import EntityTimeline from "./EntityTimeline.jsx";
 import "./App.css";
 
 const API_BASE = (
   import.meta.env.VITE_API_URL || "http://127.0.0.1:8000"
 ).replace(/\/+$/, "");
 const API_URL = `${API_BASE}/api/chat`;
+const API_STREAM_URL = `${API_BASE}/api/chat/stream`;
 const HEALTH_URL = `${API_BASE}/health`;
 const CACHE_STATS_URL = `${API_BASE}/api/cache/stats`;
 const CACHE_CLEAR_URL = `${API_BASE}/api/cache/clear`;
+const SESSIONS_URL = `${API_BASE}/api/sessions`;
+const BOOKMARKS_URL = `${API_BASE}/api/bookmarks`;
+
+const SOURCE_FILTER_OPTIONS = [
+  { id: "database", label: "Database" },
+  { id: "document", label: "Docs" },
+  { id: "email", label: "Email" },
+  { id: "slack", label: "Slack" },
+  { id: "log", label: "Logs" },
+];
 
 const suggestions = [
   {
@@ -301,6 +317,15 @@ function App() {
   const [showCachePanel, setShowCachePanel] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
 
+  // Source filters, streaming status, sessions & bookmarks, timeline tab
+  const [selectedSourceTypes, setSelectedSourceTypes] = useState([]);
+  const [streamStatus, setStreamStatus] = useState("");
+  const [sessions, setSessions] = useState([]);
+  const [activeSessionId, setActiveSessionId] = useState(null);
+  const [showSessionsDrawer, setShowSessionsDrawer] = useState(false);
+  const [bookmarks, setBookmarks] = useState([]);
+  const [evidenceTab, setEvidenceTab] = useState("sources");
+
   // References
   const inputRef = useRef(null);
   const bottomRef = useRef(null);
@@ -356,10 +381,122 @@ function App() {
     }
     checkHealth();
     fetchCacheStats();
+    fetchSessions();
+    fetchBookmarks();
     return () => {
       cancelled = true;
     };
   }, []);
+
+  async function fetchSessions() {
+    try {
+      const res = await fetch(SESSIONS_URL);
+      if (res.ok) {
+        const data = await res.json();
+        setSessions(data.sessions || []);
+      }
+    } catch {
+      // Ignore if offline
+    }
+  }
+
+  async function fetchBookmarks() {
+    try {
+      const res = await fetch(BOOKMARKS_URL);
+      if (res.ok) {
+        const data = await res.json();
+        setBookmarks(data.bookmarks || []);
+      }
+    } catch {
+      // Ignore if offline
+    }
+  }
+
+  async function persistSession(nextMessages, firstQuestion) {
+    try {
+      const title =
+        firstQuestion?.slice(0, 64) ||
+        nextMessages.find((m) => m.role === "user")?.content?.slice(0, 64) ||
+        "Investigation";
+      const res = await fetch(SESSIONS_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: activeSessionId,
+          title,
+          messages: nextMessages,
+        }),
+      });
+      if (res.ok) {
+        const saved = await res.json();
+        setActiveSessionId(saved.session_id);
+        fetchSessions();
+      }
+    } catch {
+      // Ignore persistence errors
+    }
+  }
+
+  async function loadSession(sessionId) {
+    try {
+      const res = await fetch(`${SESSIONS_URL}/${sessionId}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setMessages(data.messages || []);
+      setActiveSessionId(data.session_id);
+      setActiveSource(null);
+      setSelectedMsgIndex(null);
+      setShowSessionsDrawer(false);
+    } catch {
+      // Ignore
+    }
+  }
+
+  async function removeSession(sessionId, event) {
+    event.stopPropagation();
+    try {
+      const res = await fetch(`${SESSIONS_URL}/${sessionId}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        if (activeSessionId === sessionId) {
+          setActiveSessionId(null);
+        }
+        fetchSessions();
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  async function toggleBookmark(source) {
+    if (!source) return;
+    try {
+      const res = await fetch(BOOKMARKS_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          citation: source.citation,
+          source_type: source.source_type || "source",
+          title: source.title || source.citation,
+          snippet: (source.content || "").slice(0, 300),
+        }),
+      });
+      if (res.ok) {
+        fetchBookmarks();
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  function toggleSourceFilter(filterId) {
+    setSelectedSourceTypes((prev) =>
+      prev.includes(filterId)
+        ? prev.filter((item) => item !== filterId)
+        : [...prev, filterId],
+    );
+  }
 
   async function fetchCacheStats() {
     try {
@@ -409,6 +546,8 @@ function App() {
 
     const effectiveUseCache =
       options.bypassCache === true ? false : useCache;
+    const sourceTypesPayload =
+      selectedSourceTypes.length > 0 ? selectedSourceTypes : null;
 
     const historyPayload = messages
       .filter((msg) => !msg.error && msg.content)
@@ -422,19 +561,18 @@ function App() {
     setActiveSource(null);
     setSelectedMsgIndex(null);
     setExpandedSource(false);
+    setStreamStatus("Connecting...");
 
-    setMessages((previous) => [
-      ...previous,
-      {
-        role: "user",
-        content: text,
-      },
-    ]);
-
+    const userMsg = {
+      role: "user",
+      content: text,
+    };
+    const baseMessages = [...messages, userMsg];
+    setMessages(baseMessages);
     setLoading(true);
 
     try {
-      const response = await fetch(API_URL, {
+      const response = await fetch(API_STREAM_URL, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -443,40 +581,110 @@ function App() {
           question: text,
           history: historyPayload,
           use_cache: effectiveUseCache,
+          source_types: sourceTypesPayload,
         }),
       });
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.detail || "Something went wrong. Please try again.",
-        );
+      if (!response.ok || !response.body) {
+        let errDetail = "Something went wrong. Please try again.";
+        try {
+          const errJson = await response.json();
+          errDetail = errJson.detail || errDetail;
+        } catch {
+          // Ignore JSON parse error
+        }
+        throw new Error(errDetail);
       }
 
-      setMessages((previous) => [
-        ...previous,
-        {
-          role: "assistant",
-          content: data.answer,
-          citations: data.citations || [],
-          sources: data.sources || [],
-          documentResults: data.document_results ?? 0,
-          sqlResults: data.sql_results ?? 0,
-          sqlError: data.sql_error ?? null,
-          grounding: data.grounding ?? null,
-          cacheStatus: data.cache_status ?? "miss",
-          matchedCachedQuestion: data.matched_cached_question ?? null,
-          latencyMs: data.latency_ms ?? null,
-          suggestedFollowups: data.suggested_followups ?? [],
-          sourceQuestion: text,
-          error: false,
-        },
-      ]);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let streamedText = "";
+      let finalPayload = null;
+      let streamingMsgAdded = false;
+
+      const upsertStreamingAssistant = (contentText) => {
+        setMessages((prev) => {
+          const copy = [...prev];
+          if (!streamingMsgAdded) {
+            streamingMsgAdded = true;
+            return [
+              ...copy,
+              {
+                role: "assistant",
+                content: contentText,
+                citations: [],
+                sources: [],
+                streaming: true,
+                error: false,
+              },
+            ];
+          }
+          copy[copy.length - 1] = {
+            ...copy[copy.length - 1],
+            content: contentText,
+          };
+          return copy;
+        });
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const events = buffer.split("\n\n");
+        buffer = events.pop() || "";
+
+        for (const rawEvent of events) {
+          const line = rawEvent
+            .split("\n")
+            .find((l) => l.startsWith("data: "));
+          if (!line) continue;
+          const evt = JSON.parse(line.slice(6));
+
+          if (evt.type === "status") {
+            setStreamStatus(evt.message || "Investigating...");
+          } else if (evt.type === "token") {
+            streamedText += evt.text || "";
+            upsertStreamingAssistant(streamedText);
+          } else if (evt.type === "complete") {
+            finalPayload = evt.payload;
+          } else if (evt.type === "error") {
+            throw new Error(evt.message || "Streaming error.");
+          }
+        }
+      }
+
+      if (!finalPayload) {
+        throw new Error("Stream ended without a final response.");
+      }
+
+      const finalAssistantMsg = {
+        role: "assistant",
+        content: finalPayload.answer,
+        citations: finalPayload.citations || [],
+        sources: finalPayload.sources || [],
+        documentResults: finalPayload.document_results ?? 0,
+        sqlResults: finalPayload.sql_results ?? 0,
+        sqlError: finalPayload.sql_error ?? null,
+        grounding: finalPayload.grounding ?? null,
+        cacheStatus: finalPayload.cache_status ?? "miss",
+        matchedCachedQuestion: finalPayload.matched_cached_question ?? null,
+        latencyMs: finalPayload.latency_ms ?? null,
+        suggestedFollowups: finalPayload.suggested_followups ?? [],
+        sourceQuestion: text,
+        streaming: false,
+        error: false,
+      };
+
+      const completedMessages = [...baseMessages, finalAssistantMsg];
+      setMessages(completedMessages);
       fetchCacheStats();
+      persistSession(completedMessages, text);
     } catch (error) {
-      setMessages((previous) => [
-        ...previous,
+      setMessages([
+        ...baseMessages,
         {
           role: "assistant",
           retryQuestion: text,
@@ -490,6 +698,7 @@ function App() {
       ]);
     } finally {
       setLoading(false);
+      setStreamStatus("");
       inputRef.current?.focus();
     }
   }
@@ -505,6 +714,7 @@ function App() {
     setActiveSource(null);
     setSelectedMsgIndex(null);
     setExpandedSource(false);
+    setActiveSessionId(null);
 
     setTimeout(() => {
       inputRef.current?.focus();
@@ -608,6 +818,23 @@ function App() {
         </button>
 
         <div className="header-right">
+          <button
+            type="button"
+            className="cache-status-pill"
+            onClick={() => {
+              fetchSessions();
+              fetchBookmarks();
+              setShowSessionsDrawer((prev) => !prev);
+            }}
+            title="Saved investigations and bookmarked evidence"
+          >
+            <History size={14} />
+            <span>
+              Saved ({sessions.length})
+              {bookmarks.length > 0 ? ` · ★ ${bookmarks.length}` : ""}
+            </span>
+          </button>
+
           <div className="cache-menu-wrap">
             <button
               type="button"
@@ -713,6 +940,77 @@ function App() {
           )}
         </div>
       </header>
+
+      {showSessionsDrawer && (
+        <div className="sessions-drawer">
+          <div className="sessions-drawer-header">
+            <strong>Saved Investigations &amp; Bookmarks</strong>
+            <button
+              type="button"
+              className="source-icon-btn"
+              onClick={() => setShowSessionsDrawer(false)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          <div className="sessions-drawer-section">
+            <div className="sessions-section-label">Recent Sessions</div>
+            {sessions.length === 0 ? (
+              <p className="cache-empty-note">No saved investigations yet.</p>
+            ) : (
+              <div className="sessions-list">
+                {sessions.map((s) => (
+                  <div
+                    key={s.session_id}
+                    className={`session-row ${activeSessionId === s.session_id ? "active" : ""}`}
+                    onClick={() => loadSession(s.session_id)}
+                  >
+                    <div className="session-row-info">
+                      <strong>{s.title}</strong>
+                      <small>{s.message_count} messages</small>
+                    </div>
+                    <button
+                      type="button"
+                      className="session-delete-btn"
+                      onClick={(e) => removeSession(s.session_id, e)}
+                      title="Delete session"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="sessions-drawer-section">
+            <div className="sessions-section-label">Bookmarked Evidence</div>
+            {bookmarks.length === 0 ? (
+              <p className="cache-empty-note">No bookmarked citations yet.</p>
+            ) : (
+              <div className="sessions-list">
+                {bookmarks.map((b) => (
+                  <div key={b.citation} className="bookmark-row">
+                    <div>
+                      <strong>{b.citation}</strong>
+                      <small>{b.title}</small>
+                    </div>
+                    <button
+                      type="button"
+                      className="session-delete-btn"
+                      onClick={() => toggleBookmark(b)}
+                      title="Remove bookmark"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* HOME SCREEN */}
       {!started ? (
@@ -1091,12 +1389,37 @@ function App() {
 
                     <div className="loading-card">
                       <LoaderCircle className="loading-icon" size={20} />
-                      <span>Investigating across database, docs & logs...</span>
+                      <span>{streamStatus || "Investigating across database, docs & logs..."}</span>
                     </div>
                   </div>
                 )}
 
                 <div ref={bottomRef} />
+              </div>
+
+              {/* Source-type filters */}
+              <div className="source-filter-bar">
+                <span className="source-filter-label">
+                  <Filter size={12} />
+                  Scope:
+                </span>
+                <button
+                  type="button"
+                  className={`source-filter-pill ${selectedSourceTypes.length === 0 ? "active" : ""}`}
+                  onClick={() => setSelectedSourceTypes([])}
+                >
+                  All
+                </button>
+                {SOURCE_FILTER_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`source-filter-pill ${selectedSourceTypes.includes(opt.id) ? "active" : ""}`}
+                    onClick={() => toggleSourceFilter(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
 
               {/* Follow-up input */}
@@ -1186,12 +1509,34 @@ function App() {
                     </div>
                   </div>
 
-                  {/* Source list heading */}
-                  <div className="sources-list-heading">
-                    <strong>Unique cited references</strong>
-                    <span>{displayedAnswer.sources?.length ?? 0}</span>
+                  {/* Source list heading + Timeline toggle */}
+                  <div className="evidence-tabs">
+                    <button
+                      type="button"
+                      className={`evidence-tab-btn ${evidenceTab === "sources" ? "active" : ""}`}
+                      onClick={() => setEvidenceTab("sources")}
+                    >
+                      Sources ({displayedAnswer.sources?.length ?? 0})
+                    </button>
+                    <button
+                      type="button"
+                      className={`evidence-tab-btn ${evidenceTab === "timeline" ? "active" : ""}`}
+                      onClick={() => setEvidenceTab("timeline")}
+                    >
+                      Timeline &amp; Entities
+                    </button>
                   </div>
 
+                  {evidenceTab === "timeline" ? (
+                    <EntityTimeline
+                      sources={displayedAnswer.sources || []}
+                      onOpenSource={(src) => {
+                        setEvidenceTab("sources");
+                        openSource(src, displayedMsgIndex);
+                      }}
+                    />
+                  ) : (
+                    <>
                   {/* Actual sources */}
                   {displayedAnswer.sources?.length > 0 ? (
                     <div className="sources-list">
@@ -1255,6 +1600,19 @@ function App() {
 
                         <div className="source-detail-actions">
                           <button
+                            className={`source-icon-btn ${bookmarks.some((b) => b.citation === activeSource.citation) ? "bookmarked" : ""}`}
+                            onClick={() => toggleBookmark(activeSource)}
+                            title="Bookmark this evidence"
+                          >
+                            <Bookmark size={13} />
+                            <span>
+                              {bookmarks.some((b) => b.citation === activeSource.citation)
+                                ? "Saved"
+                                : "Save"}
+                            </span>
+                          </button>
+
+                          <button
                             className="source-icon-btn"
                             onClick={() =>
                               copySourceReference(activeSource.citation)
@@ -1311,6 +1669,8 @@ function App() {
                         Close evidence
                       </button>
                     </div>
+                  )}
+                    </>
                   )}
                 </>
               ) : (

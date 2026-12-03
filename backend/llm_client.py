@@ -91,3 +91,41 @@ def generate_text(
             raise
 
     raise RuntimeError(f"Gemini request failed: {last_error}")
+
+
+def generate_text_stream(
+    prompt: str,
+    system_instruction: str = "You are a helpful assistant.",
+    temperature: float = 0.2,
+    max_output_tokens: int = 1200,
+):
+    """
+    Stream text chunks from Gemini using generate_content_stream.
+    Falls back to yielding the full response if streaming is unavailable.
+    """
+    api_key = os.getenv("GEMINI_API_KEY")
+
+    if not api_key:
+        raise ValueError(
+            "GEMINI_API_KEY not found. Check your .env file."
+        )
+
+    with genai.Client(api_key=api_key) as client:
+        stream = client.models.generate_content_stream(
+            model=MODEL_NAME,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+            ),
+        )
+        emitted = False
+        for chunk in stream:
+            text = getattr(chunk, "text", None)
+            if text:
+                emitted = True
+                yield text
+
+        if not emitted:
+            raise RuntimeError("Gemini returned an empty stream.")

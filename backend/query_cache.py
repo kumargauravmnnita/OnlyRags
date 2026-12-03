@@ -70,14 +70,22 @@ def _history_fingerprint(history: list[dict] | None) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def _normalize_source_types(source_types: list[str] | None) -> tuple[str, ...]:
+    if not source_types:
+        return ()
+    return tuple(sorted({str(s).strip().lower() for s in source_types if str(s).strip()}))
+
+
 def _make_exact_key(
     question: str,
     history: list[dict] | None,
     top_k: int,
+    source_types: list[str] | None = None,
 ) -> str:
     norm_q = normalize_question(question)
     hist_fp = _history_fingerprint(history)
-    raw = f"{norm_q}\x00{hist_fp}\x00{top_k}"
+    src_fp = ",".join(_normalize_source_types(source_types)) or "all"
+    raw = f"{norm_q}\x00{hist_fp}\x00{top_k}\x00{src_fp}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -233,6 +241,7 @@ class QueryCache:
         question: str,
         history: list[dict] | None = None,
         top_k: int = 8,
+        source_types: list[str] | None = None,
     ) -> tuple[dict[str, Any] | None, str, str | None]:
         """
         Look up a cached RAG response.
@@ -240,8 +249,9 @@ class QueryCache:
         where cache_status is 'exact_hit', 'semantic_hit', or 'miss'.
         """
         now = time.time()
-        exact_key = _make_exact_key(question, history, top_k)
+        exact_key = _make_exact_key(question, history, top_k, source_types=source_types)
         hist_fp = _history_fingerprint(history)
+        norm_sources = _normalize_source_types(source_types)
 
         with self._lock:
             self._purge_expired_locked(now)
@@ -273,6 +283,8 @@ class QueryCache:
                             continue
                         if candidate["top_k"] != top_k:
                             continue
+                        if candidate.get("source_types", ()) != norm_sources:
+                            continue
                         if candidate["guards"] != query_guards:
                             continue
                         cand_vec = candidate.get("embedding")
@@ -301,12 +313,14 @@ class QueryCache:
         response: dict[str, Any],
         history: list[dict] | None = None,
         top_k: int = 8,
+        source_types: list[str] | None = None,
     ) -> None:
         now = time.time()
         expires_at = now + self.ttl_seconds
-        exact_key = _make_exact_key(question, history, top_k)
+        exact_key = _make_exact_key(question, history, top_k, source_types=source_types)
         norm_q = normalize_question(question)
         hist_fp = _history_fingerprint(history)
+        norm_sources = _normalize_source_types(source_types)
         guards = extract_query_guards(question)
         embedding = self._safe_embed(norm_q)
         stored_response = copy.deepcopy(response)
@@ -323,6 +337,7 @@ class QueryCache:
                 "norm_question": norm_q,
                 "history_fp": hist_fp,
                 "top_k": top_k,
+                "source_types": norm_sources,
                 "guards": guards,
                 "embedding": embedding,
                 "response": stored_response,
@@ -409,4 +424,62 @@ class QueryCache:
                 "expirations": self._expirations,
                 "hit_rate_pct": hit_rate,
                 "persistence_enabled": self.db_path is not None,
+            }
+
+
+class SqlPlanCache:
+    """Thread-safe LRU + TTL cache for generated read-only SQL plans."""
+
+    def __init__(self, max_size: int = 256, ttl_seconds: int = 3600) -> None:
+        self.max_size = max(1, int(max_size))
+        self.ttl_seconds = max(1, int(ttl_seconds))
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+
+    def _make_key(self, question: str, history: list[dict] | None) -> str:
+        raw = f"{normalize_question(question)}\x00{_history_fingerprint(history)}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def get(self, question: str, history: list[dict] | None = None) -> dict[str, Any] | None:
+        key = self._make_key(question, history)
+        now = time.time()
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                self._misses += 1
+                return None
+            expires_at, plan = item
+            if expires_at <= now:
+                self._entries.pop(key, None)
+                self._misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self._hits += 1
+            return copy.deepcopy(plan)
+
+    def put(self, question: str, plan: dict[str, Any], history: list[dict] | None = None) -> None:
+        key = self._make_key(question, history)
+        expires_at = time.time() + self.ttl_seconds
+        with self._lock:
+            self._entries[key] = (expires_at, copy.deepcopy(plan))
+            self._entries.move_to_end(key)
+            while len(self._entries) > self.max_size:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            total = self._hits + self._misses
+            return {
+                "entries": len(self._entries),
+                "hits": self._hits,
+                "misses": self._misses,
+                "hit_rate_pct": round((self._hits / total) * 100, 1) if total else 0.0,
             }

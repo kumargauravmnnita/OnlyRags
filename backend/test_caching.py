@@ -189,20 +189,20 @@ class ApiCacheEndpointsTests(unittest.TestCase):
             patch("rag_pipeline.generate_text", return_value="CR-208 summary [DOC: test.pdf#p1].") as mock_llm,
         ):
             # 1st call -> cache miss
-            d1 = main.chat(main.ChatRequest(question="Summarize CR-208", use_cache=True))
+            d1 = main.chat(main.ChatRequest(question="Summarize CR-208", use_cache=True), raw_request=None)
             self.assertEqual(d1.cache_status, "miss")
             self.assertIsNotNone(d1.latency_ms)
             self.assertEqual(mock_doc.call_count, 1)
             self.assertEqual(mock_llm.call_count, 1)
 
             # 2nd call -> exact cache hit (no LLM or retrieval call)
-            d2 = main.chat(main.ChatRequest(question="summarize cr-208", use_cache=True))
+            d2 = main.chat(main.ChatRequest(question="summarize cr-208", use_cache=True), raw_request=None)
             self.assertEqual(d2.cache_status, "exact_hit")
             self.assertEqual(mock_doc.call_count, 1)
             self.assertEqual(mock_llm.call_count, 1)
 
             # 3rd call with use_cache=False -> bypassed
-            d3 = main.chat(main.ChatRequest(question="Summarize CR-208", use_cache=False))
+            d3 = main.chat(main.ChatRequest(question="Summarize CR-208", use_cache=False), raw_request=None)
             self.assertEqual(d3.cache_status, "bypassed")
             self.assertEqual(mock_llm.call_count, 2)
 

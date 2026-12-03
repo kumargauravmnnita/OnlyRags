@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import threading
@@ -11,10 +12,11 @@ from vector_store import (
     clear_embedding_cache,
 )
 from sql_engine import get_schema, execute_readonly_query, clear_schema_cache
-from llm_client import generate_text
-from query_cache import QueryCache
+from llm_client import generate_text, generate_text_stream
+from query_cache import QueryCache, SqlPlanCache
 
 query_cache = QueryCache(embed_fn=embed_text)
+sql_plan_cache = SqlPlanCache()
 
 _telemetry_lock = threading.Lock()
 _telemetry = {
@@ -332,9 +334,10 @@ def retrieve_document_evidence(
     max_per_doc_chunks: int = 6,
     max_total_chunks: int = 44,
     max_context_chars: int = 44000,
+    allowed_source_types: list[str] | None = None,
 ):
     """
-    1. Hybrid search: global semantic search + per-source-type semantic search
+    1. Hybrid search: global semantic search + parallel per-source-type semantic search
        (document, email, slack, log) + exact entity ID / artifact lookup.
     2. Rerank candidates by semantic similarity + keyword/ID overlap.
     3. Multi-document expansion: expand top matching DOCX/PDF files (capped).
@@ -343,6 +346,16 @@ def retrieve_document_evidence(
     6. Log investigation: fetch surrounding log lines around top log hits.
     7. Balanced context budget across all source types.
     """
+    all_doc_types = ("document", "email", "slack", "log")
+    if allowed_source_types is not None:
+        active_types = tuple(
+            t for t in all_doc_types if t in {s.lower() for s in allowed_source_types}
+        )
+        if not active_types:
+            return []
+    else:
+        active_types = all_doc_types
+
     entity_ids = extract_entity_ids(question)
     artifact_refs = list(dict.fromkeys(BUCKET_OR_FILE_PATTERN.findall(question)))
     keywords = extract_keywords(question)
@@ -350,6 +363,12 @@ def retrieve_document_evidence(
     collection = get_collection()
     if collection.count() == 0:
         return []
+
+    # Pre-warm query embedding once so parallel Chroma queries share the L1 hit.
+    try:
+        embed_text(question)
+    except Exception:
+        pass
 
     # 1A. Global semantic search (broad candidate pool)
     semantic_hits = search_chunks(question, top_k=max(top_k * 3, 24))
@@ -365,6 +384,8 @@ def retrieve_document_evidence(
 
     def _add_candidate(text: str, metadata: dict, distance=None, boost: float = 0.0):
         if not text or not metadata:
+            return False
+        if metadata.get("source_type") not in active_types:
             return False
         key = _make_key(text, metadata)
         if key in seen_keys:
@@ -382,22 +403,25 @@ def retrieve_document_evidence(
     for item in semantic_hits:
         _add_candidate(item["text"], item["metadata"], item.get("distance"))
 
-    # 1B. Source-balanced semantic search so logs, Slack, emails & docs
+    # 1B. Source-balanced semantic search in parallel so logs, Slack, emails & docs
     #     are never drowned out by one dominant source type.
-    for stype in ("document", "email", "slack", "log"):
-        try:
-            typed_res = collection.query(
-                query_texts=[question],
-                n_results=5,
-                where={"source_type": stype},
-            )
-            docs_list = (typed_res.get("documents") or [[]])[0]
-            metas_list = (typed_res.get("metadatas") or [[]])[0]
-            dists_list = (typed_res.get("distances") or [[]])[0]
-            for text, metadata, dist in zip(docs_list, metas_list, dists_list):
-                _add_candidate(text, metadata, distance=dist, boost=0.05)
-        except Exception as err:
-            print(f"Typed search warning ({stype}): {err}")
+    def _query_stype(stype: str):
+        return stype, collection.query(
+            query_texts=[question],
+            n_results=5,
+            where={"source_type": stype},
+        )
+
+    with ThreadPoolExecutor(max_workers=len(active_types)) as pool:
+        for stype, typed_res in pool.map(_query_stype, active_types):
+            try:
+                docs_list = (typed_res.get("documents") or [[]])[0]
+                metas_list = (typed_res.get("metadatas") or [[]])[0]
+                dists_list = (typed_res.get("distances") or [[]])[0]
+                for text, metadata, dist in zip(docs_list, metas_list, dists_list):
+                    _add_candidate(text, metadata, distance=dist, boost=0.05)
+            except Exception as err:
+                print(f"Typed search warning ({stype}): {err}")
 
     # 1C. Exact entity ID & artifact lookup ranked semantically across all sources
     for token in (entity_ids[:3] + artifact_refs[:2]):
@@ -666,11 +690,16 @@ def extract_json(text: str):
 # 7. GENERATE SQL PLAN
 # =====================================================
 
-def generate_sql_plan(question: str, history: list[dict] | None = None):
+def generate_sql_plan(question: str, history: list[dict] | None = None, use_cache: bool = True):
     """
     Ask Gemini to generate a read-only SQL query
-    using the actual database schema.
+    using the actual database schema (cached by question + history).
     """
+    if use_cache:
+        cached_plan = sql_plan_cache.get(question, history=history)
+        if cached_plan is not None:
+            return cached_plan
+
     schema = get_schema()
     history_block = format_history(history, max_turns=4)
     history_section = (
@@ -702,14 +731,21 @@ Return only the required JSON.
         max_output_tokens=600,
     )
 
-    return extract_json(response)
+    plan = extract_json(response)
+    if use_cache and isinstance(plan, dict):
+        sql_plan_cache.put(question, plan, history=history)
+    return plan
 
 
 # =====================================================
 # 8. RETRIEVE SQL EVIDENCE
 # =====================================================
 
-def retrieve_sql_evidence(question: str, history: list[dict] | None = None):
+def retrieve_sql_evidence(
+    question: str,
+    history: list[dict] | None = None,
+    use_cache: bool = True,
+):
     """
     Generate and execute SQL when structured database information is needed.
     """
@@ -718,7 +754,7 @@ def retrieve_sql_evidence(question: str, history: list[dict] | None = None):
         return [], None
 
     try:
-        plan = generate_sql_plan(question, history=history)
+        plan = generate_sql_plan(question, history=history, use_cache=use_cache)
 
         if not isinstance(plan, dict):
             return [], "Invalid SQL plan."
@@ -1069,6 +1105,7 @@ def get_pipeline_cache_stats() -> dict:
     return {
         "embedding_cache": get_embedding_cache_stats(),
         "query_cache": query_cache.stats(),
+        "sql_plan_cache": sql_plan_cache.stats(),
         "telemetry": telemetry,
     }
 
@@ -1077,6 +1114,7 @@ def clear_all_caches(target: str = "all") -> dict:
     """Clear 'query', 'embedding', or 'all' caches and return updated stats."""
     if target in ("all", "query"):
         query_cache.clear()
+        sql_plan_cache.clear()
     if target in ("all", "embedding"):
         clear_embedding_cache()
     if target == "all":
@@ -1091,124 +1129,70 @@ def clear_all_caches(target: str = "all") -> dict:
 
 
 # =====================================================
-# 12. MAIN RAG PIPELINE
+# 12. MAIN RAG PIPELINE (PARALLEL + STREAMING)
 # =====================================================
 
-def ask_question(
+def _normalize_source_filter(source_types: list[str] | None) -> list[str] | None:
+    if not source_types:
+        return None
+    cleaned = [str(s).strip().lower() for s in source_types if str(s).strip()]
+    return cleaned or None
+
+
+def _run_parallel_retrieval(
     question: str,
-    top_k: int = 8,
-    history: list[dict] | None = None,
-    use_cache: bool = True,
+    search_query: str,
+    top_k: int,
+    history: list[dict] | None,
+    source_types: list[str] | None,
+    use_cache: bool,
 ):
-    """
-    Complete investigation pipeline with hybrid search, multi-document
-    expansion, email/Slack/log context, SQL routing, conversation memory,
-    and two-tier embedding + query caching.
-    """
-    if not isinstance(question, str) or not question.strip():
-        raise ValueError("Please enter a valid question.")
+    """Run vector/document retrieval and SQL retrieval concurrently."""
+    allowed_doc_types = None
+    run_docs = True
+    run_sql = True
 
-    t_start = time.perf_counter()
-    question = question.strip()
+    if source_types is not None:
+        doc_candidates = [t for t in source_types if t in ("document", "email", "slack", "log")]
+        allowed_doc_types = doc_candidates
+        run_docs = len(doc_candidates) > 0
+        run_sql = "database" in source_types
 
-    if use_cache:
-        cached, cache_status, matched_q = query_cache.get(
-            question,
-            history=history,
+    def _do_docs():
+        if not run_docs:
+            return [], 0.0
+        t0 = time.perf_counter()
+        res = retrieve_document_evidence(
+            search_query,
             top_k=top_k,
+            allowed_source_types=allowed_doc_types,
         )
-        if cached is not None:
-            total_ms = round((time.perf_counter() - t_start) * 1000, 1)
-            saved_calls = 2 if cached.get("sql_results", 0) > 0 else 1
-            _record_telemetry(
-                cache_hit=True,
-                total_ms=total_ms,
-                saved_llm_calls=saved_calls,
-            )
-            cached["question"] = question
-            cached["cache_status"] = cache_status
-            cached["matched_cached_question"] = matched_q
-            cached["latency_ms"] = {
-                "total_ms": total_ms,
-                "retrieval_ms": 0.0,
-                "sql_ms": 0.0,
-                "llm_ms": 0.0,
-            }
-            print(f"\nQUERY CACHE {cache_status.upper()} ({total_ms}ms)")
-            return cached
+        return res, round((time.perf_counter() - t0) * 1000, 1)
 
-    search_query = build_search_query(question, history)
+    def _do_sql():
+        if not run_sql:
+            return [], None, 0.0
+        t0 = time.perf_counter()
+        rows, err = retrieve_sql_evidence(question, history=history, use_cache=use_cache)
+        return rows, err, round((time.perf_counter() - t0) * 1000, 1)
 
-    # STEP 1: DOCUMENT SEARCH + CONTEXTUAL EXPANSION
-    print("\nSTEP 1: SEARCHING DOCUMENTS...")
-    t_ret = time.perf_counter()
-    document_results = retrieve_document_evidence(
-        search_query,
-        top_k=top_k,
-    )
-    retrieval_ms = round((time.perf_counter() - t_ret) * 1000, 1)
-    print("Document results:", len(document_results))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        doc_future = pool.submit(_do_docs)
+        sql_future = pool.submit(_do_sql)
+        document_results, retrieval_ms = doc_future.result()
+        sql_results, sql_error, sql_ms = sql_future.result()
 
-    # STEP 2: SQL RETRIEVAL
-    print("\nSTEP 2: CHECKING SQL DATABASE...")
-    t_sql = time.perf_counter()
-    sql_results, sql_error = retrieve_sql_evidence(question, history=history)
-    sql_ms = round((time.perf_counter() - t_sql) * 1000, 1)
-    print("SQL results:", len(sql_results))
-    if sql_error:
-        print("SQL retrieval warning:", sql_error)
+    return document_results, retrieval_ms, sql_results, sql_error, sql_ms
 
-    # STEP 3: PREPARE EVIDENCE
-    sql_context, sql_citations = prepare_sql_context(sql_results)
-    document_context, document_citations = prepare_document_context(
-        document_results
-    )
 
-    evidence_sections = []
-    if sql_context:
-        evidence_sections.append(sql_context)
-    if document_context:
-        evidence_sections.append(
-            "SUPPORTING DOCUMENT EVIDENCE\n\n" + document_context
-        )
-
-    all_citations = list(dict.fromkeys(sql_citations + document_citations))
-
-    # STEP 4: HANDLE NO EVIDENCE
-    if not evidence_sections:
-        total_ms = round((time.perf_counter() - t_start) * 1000, 1)
-        _record_telemetry(cache_hit=False, total_ms=total_ms)
-        empty_result = {
-            "question": question,
-            "answer": (
-                "I could not find sufficient evidence "
-                "to answer this question in the "
-                "available records."
-            ),
-            "citations": [],
-            "sources": [],
-            "document_results": len(document_results),
-            "sql_results": len(sql_results),
-            "sql_error": sql_error,
-            "cache_status": "miss" if use_cache else "bypassed",
-            "matched_cached_question": None,
-            "latency_ms": {
-                "total_ms": total_ms,
-                "retrieval_ms": retrieval_ms,
-                "sql_ms": sql_ms,
-                "llm_ms": 0.0,
-            },
-            "suggested_followups": [],
-        }
-        if use_cache:
-            query_cache.put(question, empty_result, history=history, top_k=top_k)
-        return empty_result
-
-    context = "\n\n".join(evidence_sections)
-
-    # STEP 5: GENERATE GROUNDED ANSWER
-    print("\nSTEP 3: GENERATING GROUNDED ANSWER...")
-
+def _build_answer_prompt(
+    question: str,
+    history: list[dict] | None,
+    sql_results: list[dict],
+    sql_error: str | None,
+    context: str,
+    all_citations: list[str],
+) -> str:
     if sql_results:
         sql_status = (
             f"SQL successfully retrieved {len(sql_results)} "
@@ -1226,7 +1210,7 @@ def ask_question(
         else ""
     )
 
-    prompt = f"""
+    return f"""
 {history_section}
 USER QUESTION:
 
@@ -1268,16 +1252,23 @@ INSTRUCTIONS:
 Write a clear and structured investigation answer. If multiple source types (Database, Policy/Docs, Emails, Slack, Logs) corroborate the findings, include a concise **Supporting Evidence** section citing each relevant source type.
 """
 
-    t_llm = time.perf_counter()
-    answer = generate_text(
-        prompt,
-        system_instruction=SYSTEM_INSTRUCTIONS,
-        temperature=0.1,
-        max_output_tokens=3000,
-    )
-    llm_ms = round((time.perf_counter() - t_llm) * 1000, 1)
 
-    # STEP 6: PREPARE ACTUAL SOURCE DETAILS & GROUNDING CHECK
+def _finalize_result(
+    question: str,
+    answer: str,
+    sql_results: list[dict],
+    sql_error: str | None,
+    document_results: list[dict],
+    all_citations: list[str],
+    use_cache: bool,
+    t_start: float,
+    retrieval_ms: float,
+    sql_ms: float,
+    llm_ms: float,
+    history: list[dict] | None,
+    top_k: int,
+    source_types: list[str] | None,
+) -> dict:
     used_citations, sources = prepare_source_details(
         sql_results,
         document_results,
@@ -1288,13 +1279,6 @@ Write a clear and structured investigation answer. If multiple source types (Dat
     suggested_followups = generate_suggested_followups(question, answer, sources)
     total_ms = round((time.perf_counter() - t_start) * 1000, 1)
     _record_telemetry(cache_hit=False, total_ms=total_ms)
-
-    print("\nCITATIONS USED:", len(used_citations))
-    print("SOURCE DETAILS PREPARED:", len(sources))
-    print(
-        f"GROUNDING SCORE: {grounding['score_pct']}% "
-        f"({grounding['verified_claims']}/{grounding['total_claims']})"
-    )
 
     result = {
         "question": question,
@@ -1317,6 +1301,306 @@ Write a clear and structured investigation answer. If multiple source types (Dat
     }
 
     if use_cache:
-        query_cache.put(question, result, history=history, top_k=top_k)
+        query_cache.put(
+            question,
+            result,
+            history=history,
+            top_k=top_k,
+            source_types=source_types,
+        )
 
     return result
+
+
+def ask_question(
+    question: str,
+    top_k: int = 8,
+    history: list[dict] | None = None,
+    use_cache: bool = True,
+    source_types: list[str] | None = None,
+):
+    """
+    Complete investigation pipeline with parallel hybrid + SQL retrieval,
+    source-type filtering, conversation memory, and two-tier caching.
+    """
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("Please enter a valid question.")
+
+    t_start = time.perf_counter()
+    question = question.strip()
+    norm_sources = _normalize_source_filter(source_types)
+
+    if use_cache:
+        cached, cache_status, matched_q = query_cache.get(
+            question,
+            history=history,
+            top_k=top_k,
+            source_types=norm_sources,
+        )
+        if cached is not None:
+            total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+            saved_calls = 2 if cached.get("sql_results", 0) > 0 else 1
+            _record_telemetry(
+                cache_hit=True,
+                total_ms=total_ms,
+                saved_llm_calls=saved_calls,
+            )
+            cached["question"] = question
+            cached["cache_status"] = cache_status
+            cached["matched_cached_question"] = matched_q
+            cached["latency_ms"] = {
+                "total_ms": total_ms,
+                "retrieval_ms": 0.0,
+                "sql_ms": 0.0,
+                "llm_ms": 0.0,
+            }
+            return cached
+
+    search_query = build_search_query(question, history)
+    document_results, retrieval_ms, sql_results, sql_error, sql_ms = (
+        _run_parallel_retrieval(
+            question=question,
+            search_query=search_query,
+            top_k=top_k,
+            history=history,
+            source_types=norm_sources,
+            use_cache=use_cache,
+        )
+    )
+
+    sql_context, sql_citations = prepare_sql_context(sql_results)
+    document_context, document_citations = prepare_document_context(
+        document_results
+    )
+
+    evidence_sections = []
+    if sql_context:
+        evidence_sections.append(sql_context)
+    if document_context:
+        evidence_sections.append(
+            "SUPPORTING DOCUMENT EVIDENCE\n\n" + document_context
+        )
+
+    all_citations = list(dict.fromkeys(sql_citations + document_citations))
+
+    if not evidence_sections:
+        total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+        _record_telemetry(cache_hit=False, total_ms=total_ms)
+        empty_result = {
+            "question": question,
+            "answer": (
+                "I could not find sufficient evidence "
+                "to answer this question in the "
+                "available records."
+            ),
+            "citations": [],
+            "sources": [],
+            "document_results": len(document_results),
+            "sql_results": len(sql_results),
+            "sql_error": sql_error,
+            "cache_status": "miss" if use_cache else "bypassed",
+            "matched_cached_question": None,
+            "latency_ms": {
+                "total_ms": total_ms,
+                "retrieval_ms": retrieval_ms,
+                "sql_ms": sql_ms,
+                "llm_ms": 0.0,
+            },
+            "suggested_followups": [],
+        }
+        if use_cache:
+            query_cache.put(
+                question,
+                empty_result,
+                history=history,
+                top_k=top_k,
+                source_types=norm_sources,
+            )
+        return empty_result
+
+    context = "\n\n".join(evidence_sections)
+    prompt = _build_answer_prompt(
+        question, history, sql_results, sql_error, context, all_citations
+    )
+
+    t_llm = time.perf_counter()
+    answer = generate_text(
+        prompt,
+        system_instruction=SYSTEM_INSTRUCTIONS,
+        temperature=0.1,
+        max_output_tokens=3000,
+    )
+    llm_ms = round((time.perf_counter() - t_llm) * 1000, 1)
+
+    return _finalize_result(
+        question=question,
+        answer=answer,
+        sql_results=sql_results,
+        sql_error=sql_error,
+        document_results=document_results,
+        all_citations=all_citations,
+        use_cache=use_cache,
+        t_start=t_start,
+        retrieval_ms=retrieval_ms,
+        sql_ms=sql_ms,
+        llm_ms=llm_ms,
+        history=history,
+        top_k=top_k,
+        source_types=norm_sources,
+    )
+
+
+def ask_question_stream(
+    question: str,
+    top_k: int = 8,
+    history: list[dict] | None = None,
+    use_cache: bool = True,
+    source_types: list[str] | None = None,
+):
+    """
+    Generator yielding SSE-ready event dicts:
+    - {"type": "status", "message": "..."}
+    - {"type": "token", "text": "..."}
+    - {"type": "complete", "payload": {...}}
+    """
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("Please enter a valid question.")
+
+    t_start = time.perf_counter()
+    question = question.strip()
+    norm_sources = _normalize_source_filter(source_types)
+
+    if use_cache:
+        cached, cache_status, matched_q = query_cache.get(
+            question,
+            history=history,
+            top_k=top_k,
+            source_types=norm_sources,
+        )
+        if cached is not None:
+            total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+            saved_calls = 2 if cached.get("sql_results", 0) > 0 else 1
+            _record_telemetry(
+                cache_hit=True,
+                total_ms=total_ms,
+                saved_llm_calls=saved_calls,
+            )
+            cached["question"] = question
+            cached["cache_status"] = cache_status
+            cached["matched_cached_question"] = matched_q
+            cached["latency_ms"] = {
+                "total_ms": total_ms,
+                "retrieval_ms": 0.0,
+                "sql_ms": 0.0,
+                "llm_ms": 0.0,
+            }
+            yield {"type": "status", "message": f"Serving from {cache_status.replace('_', ' ')}..."}
+            yield {"type": "token", "text": cached["answer"]}
+            yield {"type": "complete", "payload": cached}
+            return
+
+    yield {"type": "status", "message": "Searching documents & SQL database in parallel..."}
+    search_query = build_search_query(question, history)
+    document_results, retrieval_ms, sql_results, sql_error, sql_ms = (
+        _run_parallel_retrieval(
+            question=question,
+            search_query=search_query,
+            top_k=top_k,
+            history=history,
+            source_types=norm_sources,
+            use_cache=use_cache,
+        )
+    )
+
+    sql_context, sql_citations = prepare_sql_context(sql_results)
+    document_context, document_citations = prepare_document_context(
+        document_results
+    )
+
+    evidence_sections = []
+    if sql_context:
+        evidence_sections.append(sql_context)
+    if document_context:
+        evidence_sections.append(
+            "SUPPORTING DOCUMENT EVIDENCE\n\n" + document_context
+        )
+
+    all_citations = list(dict.fromkeys(sql_citations + document_citations))
+
+    if not evidence_sections:
+        total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+        _record_telemetry(cache_hit=False, total_ms=total_ms)
+        empty_result = {
+            "question": question,
+            "answer": (
+                "I could not find sufficient evidence "
+                "to answer this question in the "
+                "available records."
+            ),
+            "citations": [],
+            "sources": [],
+            "document_results": len(document_results),
+            "sql_results": len(sql_results),
+            "sql_error": sql_error,
+            "cache_status": "miss" if use_cache else "bypassed",
+            "matched_cached_question": None,
+            "latency_ms": {
+                "total_ms": total_ms,
+                "retrieval_ms": retrieval_ms,
+                "sql_ms": sql_ms,
+                "llm_ms": 0.0,
+            },
+            "suggested_followups": [],
+        }
+        if use_cache:
+            query_cache.put(
+                question,
+                empty_result,
+                history=history,
+                top_k=top_k,
+                source_types=norm_sources,
+            )
+        yield {"type": "token", "text": empty_result["answer"]}
+        yield {"type": "complete", "payload": empty_result}
+        return
+
+    yield {
+        "type": "status",
+        "message": f"Synthesizing grounded answer ({len(document_results)} chunks, {len(sql_results)} SQL rows)...",
+    }
+    context = "\n\n".join(evidence_sections)
+    prompt = _build_answer_prompt(
+        question, history, sql_results, sql_error, context, all_citations
+    )
+
+    t_llm = time.perf_counter()
+    chunks: list[str] = []
+    for piece in generate_text_stream(
+        prompt,
+        system_instruction=SYSTEM_INSTRUCTIONS,
+        temperature=0.1,
+        max_output_tokens=3000,
+    ):
+        chunks.append(piece)
+        yield {"type": "token", "text": piece}
+
+    answer = "".join(chunks).strip()
+    llm_ms = round((time.perf_counter() - t_llm) * 1000, 1)
+
+    result = _finalize_result(
+        question=question,
+        answer=answer,
+        sql_results=sql_results,
+        sql_error=sql_error,
+        document_results=document_results,
+        all_citations=all_citations,
+        use_cache=use_cache,
+        t_start=t_start,
+        retrieval_ms=retrieval_ms,
+        sql_ms=sql_ms,
+        llm_ms=llm_ms,
+        history=history,
+        top_k=top_k,
+        source_types=norm_sources,
+    )
+    yield {"type": "complete", "payload": result}
