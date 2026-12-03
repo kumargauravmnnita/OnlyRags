@@ -22,7 +22,10 @@ flowchart LR
 - **Hybrid Search & Contextual Expansion**: Combines ChromaDB semantic search (`all-MiniLM-L6-v2`) with exact entity-ID lookup (`CR-*`, `EMP-*`, `PAY-*`, `TXN-*`, etc.), relevance reranking, multi-document expansion, email thread retrieval, Slack thread context, and surrounding log line investigation.
 - **Read-Only SQLite Query Engine**: Uses `?mode=ro`, `PRAGMA query_only = ON`, parameterized queries, and strict `SELECT`/`WITH` validation with primary-key citation aliases (`cite_<table>`).
 - **Conversation Memory**: Sends recent turns from the frontend to resolve follow-up questions (e.g., *"Who approved it?"*).
-- **Interactive Evidence Panel**: Click any inline `[SQL: ...]`, `[DOC: ...]`, `[EMAIL: ...]`, `[SLACK: ...]`, or `[LOG: ...]` citation to inspect the original source record, copy the reference, or expand the preview.
+- **Interactive Evidence Panel & Entity Timeline**: Click any inline `[SQL: ...]`, `[DOC: ...]`, `[EMAIL: ...]`, `[SLACK: ...]`, or `[LOG: ...]` citation to inspect the original source record, bookmark it, or switch to the **Timeline & Entities** tab for a chronological event view.
+- **Multi-Tier Caching & Telemetry**: L1 in-memory LRU + L2 SQLite embedding cache, exact + entity-guarded semantic query cache, SQL-plan cache, SQLite schema cache, per-stage latency breakdown, and a live Cache Inspector in the UI.
+- **SSE Streaming, Parallel Retrieval & Scope Filters**: Streams retrieval status and Gemini tokens via `/api/chat/stream`, runs ChromaDB + SQL retrieval concurrently, and supports source-type scope filtering (`database`, `document`, `email`, `slack`, `log`) with sliding-window rate limiting.
+- **Persistent Sessions & Bookmarks**: Saves multi-turn investigation sessions and bookmarked citations in SQLite via `/api/sessions` and `/api/bookmarks`.
 
 ---
 
@@ -31,11 +34,14 @@ flowchart LR
 ```text
 OnlyRags/
 ├── backend/
-│   ├── main.py                # FastAPI server (/health, /api/chat)
-│   ├── rag_pipeline.py        # Hybrid retrieval, SQL routing, citation extraction
-│   ├── llm_client.py          # Gemini client with 429/503 exponential backoff retry
-│   ├── sql_engine.py          # Strictly read-only SQLite query engine
-│   ├── vector_store.py        # Persistent ChromaDB upsert & search
+│   ├── main.py                # FastAPI server (/health, /api/chat, /api/chat/stream, /api/cache/*, /api/sessions, /api/bookmarks)
+│   ├── rag_pipeline.py        # Parallel hybrid retrieval, SQL routing, streaming, citation extraction
+│   ├── embedding_cache.py     # L1 LRU + L2 SQLite embedding cache wrapper for ChromaDB
+│   ├── query_cache.py         # Exact + entity-guarded semantic query cache & SQL-plan cache
+│   ├── session_store.py       # SQLite persistence for investigation sessions & bookmarks
+│   ├── llm_client.py          # Gemini client with streaming & 429/503 exponential backoff retry
+│   ├── sql_engine.py          # Strictly read-only SQLite query engine + schema cache
+│   ├── vector_store.py        # Persistent ChromaDB upsert, cached embeddings & search
 │   ├── build_index.py         # Full dataset ingestion + chunking + ChromaDB indexing
 │   ├── ingestion.py           # Unified dataset loader orchestrator
 │   ├── docx_loader.py         # Pure-Python DOCX loader (zipfile + ElementTree)
@@ -49,9 +55,12 @@ OnlyRags/
 │   ├── text_loader.py         # .txt / .md loader
 │   ├── chunker.py             # Character-based text chunker (1800 chars, 250 overlap)
 │   ├── evaluate_rag.py        # Unit, security, vector search & E2E RAG evaluation
+│   ├── test_caching.py        # Unit & endpoint tests for embedding/query/schema caches
+│   ├── test_features.py       # Unit tests for SQL-plan cache, rate limiter, SSE & sessions
 │   └── requirements.txt       # Python dependencies
 ├── frontend/
-│   ├── src/App.jsx            # React chat & evidence inspection UI
+│   ├── src/App.jsx            # React chat, SSE streaming, cache inspector & sessions UI
+│   ├── src/EntityTimeline.jsx # Chronological evidence timeline & entity extraction view
 │   ├── src/App.css            # Styling & responsive layout
 │   └── package.json           # Frontend dependencies
 ├── .env.example               # Environment variable template
@@ -72,6 +81,13 @@ GEMINI_API_KEY=your_gemini_api_key_here
 # Optional:
 # GEMINI_MODEL=gemini-3.5-flash-lite
 # ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+# CACHE_DB_PATH=OnlyRags/.cache/cache.db
+# EMBEDDING_CACHE_MAX_SIZE=4096
+# QUERY_CACHE_MAX_SIZE=256
+# QUERY_CACHE_TTL_SECONDS=3600
+# QUERY_CACHE_SEMANTIC_THRESHOLD=0.96
+# RATE_LIMIT_MAX_REQUESTS=60
+# RATE_LIMIT_WINDOW_SECONDS=60
 ```
 
 ### 2. One-Command Quick Start (Windows PowerShell)
@@ -144,6 +160,8 @@ Every response runs through a two-layer grounding check:
 Run the unit, security, vector search, and end-to-end RAG evaluation suite:
 ```bash
 python OnlyRags/backend/evaluate_rag.py
+python OnlyRags/backend/test_caching.py
+python OnlyRags/backend/test_features.py
 ```
 
 ---
