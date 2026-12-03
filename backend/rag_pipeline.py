@@ -910,6 +910,76 @@ def prepare_source_details(
     return final_citations, sources
 
 
+def _normalize_numeric_text(text: str) -> str:
+    """Normalize commas and .00 decimals so 4,20,000.00 matches 420000.0."""
+    no_commas = re.sub(r"(?<=\d),(?=\d)", "", text)
+    return re.sub(r"\b(\d+)\.0+\b", r"\1", no_commas)
+
+
+def verify_grounding(answer: str, sql_results: list, document_results: list) -> dict:
+    """
+    Cross-check entity IDs, IPs, S3 buckets, and numeric amounts in the answer
+    against the retrieved SQL + document evidence corpus.
+    """
+    evidence_parts = [json.dumps(sql_results, ensure_ascii=False)]
+    evidence_parts.extend(item.get("text", "") for item in document_results)
+    raw_corpus = "\n".join(evidence_parts)
+    norm_corpus = _normalize_numeric_text(raw_corpus).lower()
+
+    # Collect verifiable claim tokens from the answer
+    claims: list[str] = []
+
+    for eid in re.findall(
+        r"\b(?:CR|EMP|PAY|TXN|AG|STR|OVR|INC|PRJ|EM|SL)-\d+\b",
+        answer,
+        re.IGNORECASE,
+    ):
+        token = eid.upper()
+        if token not in claims:
+            claims.append(token)
+
+    for ip_or_bucket in re.findall(
+        r"(?:s3://[a-zA-Z0-9._-]+|\b(?:\d{1,3}\.){3}\d{1,3}\b)",
+        answer,
+        re.IGNORECASE,
+    ):
+        if ip_or_bucket not in claims:
+            claims.append(ip_or_bucket)
+
+    norm_answer = _normalize_numeric_text(answer)
+    for num in re.findall(r"\b\d{3,}(?:\.\d+)?\b", norm_answer):
+        # Skip common years like 2026
+        if num in ("2024", "2025", "2026", "2027"):
+            continue
+        if num not in claims:
+            claims.append(num)
+
+    if not claims:
+        return {
+            "verified_claims": 0,
+            "total_claims": 0,
+            "score_pct": 100,
+            "unverified_claims": [],
+        }
+
+    verified = 0
+    unverified: list[str] = []
+    for claim in claims:
+        norm_claim = _normalize_numeric_text(claim).lower()
+        if norm_claim in norm_corpus or _normalize_citation_key(claim) in _normalize_citation_key(raw_corpus):
+            verified += 1
+        else:
+            unverified.append(claim)
+
+    total = len(claims)
+    return {
+        "verified_claims": verified,
+        "total_claims": total,
+        "score_pct": round((verified / total) * 100),
+        "unverified_claims": unverified[:5],
+    }
+
+
 # =====================================================
 # 12. MAIN RAG PIPELINE
 # =====================================================
@@ -1047,16 +1117,21 @@ Write a clear and structured investigation answer. If multiple source types (Dat
         max_output_tokens=3000,
     )
 
-    # STEP 6: PREPARE ACTUAL SOURCE DETAILS
+    # STEP 6: PREPARE ACTUAL SOURCE DETAILS & GROUNDING CHECK
     used_citations, sources = prepare_source_details(
         sql_results,
         document_results,
         answer,
         all_citations,
     )
+    grounding = verify_grounding(answer, sql_results, document_results)
 
     print("\nCITATIONS USED:", len(used_citations))
     print("SOURCE DETAILS PREPARED:", len(sources))
+    print(
+        f"GROUNDING SCORE: {grounding['score_pct']}% "
+        f"({grounding['verified_claims']}/{grounding['total_claims']})"
+    )
 
     return {
         "question": question,
@@ -1066,4 +1141,5 @@ Write a clear and structured investigation answer. If multiple source types (Dat
         "document_results": len(document_results),
         "sql_results": len(sql_results),
         "sql_error": sql_error,
+        "grounding": grounding,
     }

@@ -419,6 +419,7 @@ function App() {
           documentResults: data.document_results ?? 0,
           sqlResults: data.sql_results ?? 0,
           sqlError: data.sql_error ?? null,
+          grounding: data.grounding ?? null,
           error: false,
         },
       ]);
@@ -711,9 +712,25 @@ function App() {
                             </div>
 
                             {!message.error && (
-                              <span className="answer-tag">
+                              <span
+                                className={`answer-tag ${
+                                  message.grounding &&
+                                  message.grounding.total_claims > 0 &&
+                                  message.grounding.score_pct < 90
+                                    ? "partial-grounding"
+                                    : ""
+                                }`}
+                                title={
+                                  message.grounding?.unverified_claims?.length
+                                    ? `Unmatched claims: ${message.grounding.unverified_claims.join(", ")}`
+                                    : "All entity IDs and numeric claims verified against retrieved evidence"
+                                }
+                              >
                                 <ShieldCheck size={13} />
-                                Evidence-based
+                                {message.grounding &&
+                                message.grounding.total_claims > 0
+                                  ? `Verified Grounding • ${message.grounding.score_pct}% (${message.grounding.verified_claims}/${message.grounding.total_claims})`
+                                  : "Evidence-based"}
                               </span>
                             )}
                           </div>

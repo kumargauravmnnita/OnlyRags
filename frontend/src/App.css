@@ -1722,3 +1722,8 @@ input:focus-visible {
 .answer-actions {
   gap: 12px;
 }
+
+.answer-tag.partial-grounding {
+  background: var(--orange-light);
+  color: #b8620f;
+}

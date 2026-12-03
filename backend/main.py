@@ -72,6 +72,13 @@ class SourceDetail(BaseModel):
     content: str
 
 
+class GroundingSummary(BaseModel):
+    verified_claims: int = 0
+    total_claims: int = 0
+    score_pct: int = 100
+    unverified_claims: list[str] = Field(default_factory=list)
+
+
 class ChatResponse(BaseModel):
     question: str
     answer: str
@@ -80,6 +87,7 @@ class ChatResponse(BaseModel):
     document_results: int
     sql_results: int
     sql_error: str | None = None
+    grounding: GroundingSummary | None = None
 
 
 # =====================================================
@@ -138,6 +146,7 @@ def chat(request: ChatRequest):
             document_results=result["document_results"],
             sql_results=result["sql_results"],
             sql_error=result.get("sql_error"),
+            grounding=result.get("grounding"),
         )
 
     except ValueError as error:

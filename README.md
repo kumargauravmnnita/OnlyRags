@@ -74,7 +74,13 @@ GEMINI_API_KEY=your_gemini_api_key_here
 # ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 ```
 
-### 2. Backend Setup
+### 2. One-Command Quick Start (Windows PowerShell)
+```powershell
+.\OnlyRags\start.ps1
+```
+This launches both the FastAPI backend (`http://127.0.0.1:8000`) and the React frontend (`http://localhost:5173`).
+
+### 3. Backend Setup (Manual)
 Ensure `mwi_dataset/` is located beside `OnlyRags/` (or set `MWI_DATASET_DIR=/path/to/mwi_dataset`).
 
 ```bash
@@ -91,7 +97,7 @@ Start the FastAPI server:
 uvicorn main:app --app-dir OnlyRags/backend --host 127.0.0.1 --port 8000 --reload
 ```
 
-### 3. Frontend Setup
+### 4. Frontend Setup
 ```bash
 cd OnlyRags/frontend
 npm install
@@ -110,6 +116,26 @@ Every factual claim is grounded with exact source references:
 - **Email**: `[EMAIL: EML-0042]`
 - **Slack**: `[SLACK: MSG-0194]`
 - **Logs / CSV / JSONL**: `[LOG: auth_access.log:154]`
+
+---
+
+## Demo Investigation Questions
+
+| Scenario | Sample Question | Sources Correlated |
+|---|---|---|
+| **Payout Exception Audit** | *Which creator received a major Q3 payout despite failing mandatory onboarding requirements? How much was paid, and who approved it?* | SQLite (`creators`, `payouts`), PDF Policy, Emails, Slack |
+| **Cloud Storage Exposure** | *Which cloud storage bucket caused the PII and SDK exposure? What files were inside it, and which security standard did it violate?* | PDF Policy, Emails, Slack, `cloud_acl_audit.json` |
+| **DMCA Repeat-Infringer Audit** | *What is MWI's policy for handling creators who receive multiple DMCA copyright strikes, and which creators currently have unresolved strikes in the database?* | PDF SOP, SQLite (`dmca_strikes`, `creators`), Emails |
+| **Follow-Up Memory** | *Turn 1: What was the gross and net payout for creator CR-208? → Turn 2: Who approved it?* | Conversation History + SQLite + Emails |
+| **Hallucination Guard** | *What was MWI's office lunch budget for Antarctica in 2030?* | Abstains cleanly with insufficient-evidence notice |
+
+---
+
+## Grounding & Citation Verification
+
+Every response runs through a two-layer grounding check:
+1. **Citation Canonicalization**: Only citations present in the retrieved SQL/ChromaDB evidence pool are surfaced (with automatic leading-zero normalization like `EM-018` → `EM-0018`).
+2. **Claim-Level Verification**: `verify_grounding` cross-checks entity IDs, IPs, S3 URIs, and numeric amounts in the generated answer against the retrieved evidence and surfaces a **Verified Grounding** score badge in the UI.
 
 ---
 
