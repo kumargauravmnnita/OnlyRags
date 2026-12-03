@@ -815,6 +815,11 @@ Content:
 # 11. PREPARE ACTUAL SOURCE DETAILS
 # =====================================================
 
+def _normalize_citation_key(citation: str) -> str:
+    """Normalize leading zeros in numeric IDs (e.g. EM-0018 -> em-18) for fuzzy matching."""
+    return re.sub(r"-0+(\d+)", r"-\1", citation.strip().lower())
+
+
 def prepare_source_details(
     sql_results,
     document_results,
@@ -824,14 +829,23 @@ def prepare_source_details(
     """
     Return the actual source content for citations that Gemini used in its answer.
     Multiple chunks with the same citation are combined.
+    Also canonicalizes minor zero-padding differences (e.g. EM-018 -> EM-0018).
     """
+    norm_map = {
+        _normalize_citation_key(c): c
+        for c in all_citations
+    }
+
     answer_citations = extract_citations_from_answer(answer)
 
-    used_citations = [
-        citation
-        for citation in answer_citations
-        if citation in all_citations
-    ]
+    used_citations = []
+    for citation in answer_citations:
+        if citation in all_citations:
+            canonical = citation
+        else:
+            canonical = norm_map.get(_normalize_citation_key(citation))
+        if canonical and canonical not in used_citations:
+            used_citations.append(canonical)
 
     sources_by_citation = {}
 
