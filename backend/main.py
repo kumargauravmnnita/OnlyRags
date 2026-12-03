@@ -1,11 +1,15 @@
 import os
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from rag_pipeline import ask_question
+from rag_pipeline import (
+    ask_question,
+    clear_all_caches,
+    get_pipeline_cache_stats,
+)
 from vector_store import get_collection
 from sql_engine import DB_PATH
 
@@ -62,6 +66,10 @@ class ChatRequest(BaseModel):
         max_length=20,
         description="Recent conversation turns for follow-up context",
     )
+    use_cache: bool = Field(
+        default=True,
+        description="Whether to serve or store query cache entries",
+    )
 
 
 class SourceDetail(BaseModel):
@@ -79,6 +87,13 @@ class GroundingSummary(BaseModel):
     unverified_claims: list[str] = Field(default_factory=list)
 
 
+class LatencyBreakdown(BaseModel):
+    total_ms: float = 0.0
+    retrieval_ms: float = 0.0
+    sql_ms: float = 0.0
+    llm_ms: float = 0.0
+
+
 class ChatResponse(BaseModel):
     question: str
     answer: str
@@ -88,6 +103,10 @@ class ChatResponse(BaseModel):
     sql_results: int
     sql_error: str | None = None
     grounding: GroundingSummary | None = None
+    cache_status: str = "miss"
+    matched_cached_question: str | None = None
+    latency_ms: LatencyBreakdown | None = None
+    suggested_followups: list[str] = Field(default_factory=list)
 
 
 # =====================================================
@@ -109,10 +128,29 @@ def health_check():
     except Exception:
         vector_count = -1
 
+    cache_stats = get_pipeline_cache_stats()
+
     return {
         "status": "healthy",
         "chroma_vectors": vector_count,
         "sqlite_ready": DB_PATH.is_file(),
+        "embedding_cache_entries": cache_stats["embedding_cache"]["l1_entries"],
+        "query_cache_entries": cache_stats["query_cache"]["entries"],
+    }
+
+
+@app.get("/api/cache/stats")
+def cache_stats():
+    return get_pipeline_cache_stats()
+
+
+@app.post("/api/cache/clear")
+def cache_clear(
+    target: Literal["all", "query", "embedding"] = Query(default="all"),
+):
+    return {
+        "cleared": target,
+        "stats": clear_all_caches(target=target),
     }
 
 
@@ -136,7 +174,11 @@ def chat(request: ChatRequest):
     ]
 
     try:
-        result = ask_question(question, history=history)
+        result = ask_question(
+            question,
+            history=history,
+            use_cache=request.use_cache,
+        )
 
         return ChatResponse(
             question=result["question"],
@@ -147,6 +189,10 @@ def chat(request: ChatRequest):
             sql_results=result["sql_results"],
             sql_error=result.get("sql_error"),
             grounding=result.get("grounding"),
+            cache_status=result.get("cache_status", "miss"),
+            matched_cached_question=result.get("matched_cached_question"),
+            latency_ms=result.get("latency_ms"),
+            suggested_followups=result.get("suggested_followups", []),
         )
 
     except ValueError as error:

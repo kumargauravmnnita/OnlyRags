@@ -21,6 +21,10 @@ import {
   Maximize2,
   Minimize2,
   Download,
+  Zap,
+  Clock,
+  Trash2,
+  RefreshCw,
 } from "lucide-react";
 
 import "./App.css";
@@ -30,6 +34,8 @@ const API_BASE = (
 ).replace(/\/+$/, "");
 const API_URL = `${API_BASE}/api/chat`;
 const HEALTH_URL = `${API_BASE}/health`;
+const CACHE_STATS_URL = `${API_BASE}/api/cache/stats`;
+const CACHE_CLEAR_URL = `${API_BASE}/api/cache/clear`;
 
 const suggestions = [
   {
@@ -284,12 +290,16 @@ function App() {
   const [copiedMsgIndex, setCopiedMsgIndex] = useState(null);
   const [copiedSourceRef, setCopiedSourceRef] = useState(false);
 
-  // Live backend health status
+  // Live backend health & cache state
   const [health, setHealth] = useState({
     status: "checking",
     chromaVectors: null,
     sqliteReady: false,
   });
+  const [useCache, setUseCache] = useState(true);
+  const [cacheStats, setCacheStats] = useState(null);
+  const [showCachePanel, setShowCachePanel] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
 
   // References
   const inputRef = useRef(null);
@@ -345,10 +355,41 @@ function App() {
       }
     }
     checkHealth();
+    fetchCacheStats();
     return () => {
       cancelled = true;
     };
   }, []);
+
+  async function fetchCacheStats() {
+    try {
+      const res = await fetch(CACHE_STATS_URL);
+      if (res.ok) {
+        const data = await res.json();
+        setCacheStats(data);
+      }
+    } catch {
+      // Ignore if backend is offline
+    }
+  }
+
+  async function handleClearCache() {
+    if (clearingCache) return;
+    setClearingCache(true);
+    try {
+      const res = await fetch(`${CACHE_CLEAR_URL}?target=all`, {
+        method: "POST",
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setCacheStats(data.stats || null);
+      }
+    } catch {
+      // Ignore network error
+    } finally {
+      setClearingCache(false);
+    }
+  }
 
   // Automatically scroll to the latest message
   useEffect(() => {
@@ -361,10 +402,13 @@ function App() {
   // SEND QUESTION TO FASTAPI
   // =====================================================
 
-  async function sendQuestion(value) {
+  async function sendQuestion(value, options = {}) {
     const text = value.trim();
 
     if (!text || loading) return;
+
+    const effectiveUseCache =
+      options.bypassCache === true ? false : useCache;
 
     const historyPayload = messages
       .filter((msg) => !msg.error && msg.content)
@@ -398,6 +442,7 @@ function App() {
         body: JSON.stringify({
           question: text,
           history: historyPayload,
+          use_cache: effectiveUseCache,
         }),
       });
 
@@ -420,9 +465,15 @@ function App() {
           sqlResults: data.sql_results ?? 0,
           sqlError: data.sql_error ?? null,
           grounding: data.grounding ?? null,
+          cacheStatus: data.cache_status ?? "miss",
+          matchedCachedQuestion: data.matched_cached_question ?? null,
+          latencyMs: data.latency_ms ?? null,
+          suggestedFollowups: data.suggested_followups ?? [],
+          sourceQuestion: text,
           error: false,
         },
       ]);
+      fetchCacheStats();
     } catch (error) {
       setMessages((previous) => [
         ...previous,
@@ -557,6 +608,94 @@ function App() {
         </button>
 
         <div className="header-right">
+          <div className="cache-menu-wrap">
+            <button
+              type="button"
+              className={`cache-status-pill ${useCache ? "enabled" : "disabled"}`}
+              onClick={() => {
+                fetchCacheStats();
+                setShowCachePanel((prev) => !prev);
+              }}
+              title="Inspect embedding & query cache metrics"
+            >
+              <Zap size={14} />
+              <span>
+                Cache {useCache ? "On" : "Off"}
+                {cacheStats?.query_cache?.hits
+                  ? ` · ${cacheStats.query_cache.hits} hit${cacheStats.query_cache.hits === 1 ? "" : "s"}`
+                  : ""}
+              </span>
+            </button>
+
+            {showCachePanel && (
+              <div className="cache-popover">
+                <div className="cache-popover-header">
+                  <strong>Cache &amp; Performance</strong>
+                  <button
+                    type="button"
+                    className={`cache-toggle-btn ${useCache ? "on" : "off"}`}
+                    onClick={() => setUseCache((prev) => !prev)}
+                  >
+                    {useCache ? "Enabled" : "Bypassed"}
+                  </button>
+                </div>
+
+                {cacheStats ? (
+                  <div className="cache-stats-grid">
+                    <div className="cache-stat-card">
+                      <span className="cache-stat-label">Embedding Cache</span>
+                      <span className="cache-stat-value">
+                        {cacheStats.embedding_cache.l1_entries} L1 /{" "}
+                        {cacheStats.embedding_cache.l2_entries} L2
+                      </span>
+                      <span className="cache-stat-sub">
+                        {cacheStats.embedding_cache.hits} hits (
+                        {cacheStats.embedding_cache.hit_rate_pct}%)
+                      </span>
+                    </div>
+
+                    <div className="cache-stat-card">
+                      <span className="cache-stat-label">Query Cache</span>
+                      <span className="cache-stat-value">
+                        {cacheStats.query_cache.entries} entries
+                      </span>
+                      <span className="cache-stat-sub">
+                        {cacheStats.query_cache.exact_hits} exact ·{" "}
+                        {cacheStats.query_cache.semantic_hits} semantic
+                      </span>
+                    </div>
+
+                    <div className="cache-stat-card">
+                      <span className="cache-stat-label">LLM Calls Saved</span>
+                      <span className="cache-stat-value">
+                        {cacheStats.telemetry.llm_calls_saved}
+                      </span>
+                      <span className="cache-stat-sub">
+                        Avg {cacheStats.telemetry.avg_latency_ms}ms
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="cache-empty-note">
+                    Connect to backend to view live cache metrics.
+                  </p>
+                )}
+
+                <div className="cache-popover-footer">
+                  <button
+                    type="button"
+                    className="cache-clear-btn"
+                    onClick={handleClearCache}
+                    disabled={clearingCache}
+                  >
+                    <Trash2 size={13} />
+                    {clearingCache ? "Clearing..." : "Clear All Caches"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
           <span className={`workspace-label ${health.status}`}>
             <span className={`status-dot ${health.status}`} />
             {health.status === "online" && health.chromaVectors !== null
@@ -796,6 +935,39 @@ function App() {
                                   <ShieldCheck size={14} />
                                   {message.sources?.length ?? 0} cited sources
                                 </span>
+
+                                {message.latencyMs && (
+                                  <span
+                                    className={`latency-badge ${
+                                      message.cacheStatus === "exact_hit" ||
+                                      message.cacheStatus === "semantic_hit"
+                                        ? "cache-hit"
+                                        : ""
+                                    }`}
+                                    title={
+                                      message.matchedCachedQuestion
+                                        ? `Matched: "${message.matchedCachedQuestion}"`
+                                        : `Retrieval: ${message.latencyMs.retrieval_ms}ms · SQL: ${message.latencyMs.sql_ms}ms · LLM: ${message.latencyMs.llm_ms}ms`
+                                    }
+                                  >
+                                    {message.cacheStatus === "exact_hit" ? (
+                                      <>
+                                        <Zap size={13} />
+                                        Exact Cache · {message.latencyMs.total_ms}ms
+                                      </>
+                                    ) : message.cacheStatus === "semantic_hit" ? (
+                                      <>
+                                        <Zap size={13} />
+                                        Semantic Cache · {message.latencyMs.total_ms}ms
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Clock size={13} />
+                                        {(message.latencyMs.total_ms / 1000).toFixed(1)}s
+                                      </>
+                                    )}
+                                  </span>
+                                )}
                               </div>
 
                               {message.sources?.length > 0 && (
@@ -836,10 +1008,48 @@ function App() {
                                   )}
                                 </div>
                               )}
+
+                              {message.suggestedFollowups?.length > 0 && (
+                                <div className="followup-chips">
+                                  <span className="inline-citations-title">
+                                    Suggested follow-ups
+                                  </span>
+                                  <div className="followup-chips-list">
+                                    {message.suggestedFollowups.map(
+                                      (followup, fIdx) => (
+                                        <button
+                                          key={`followup-${index}-${fIdx}`}
+                                          type="button"
+                                          className="followup-chip"
+                                          onClick={() => sendQuestion(followup)}
+                                          disabled={loading}
+                                        >
+                                          {followup}
+                                        </button>
+                                      ),
+                                    )}
+                                  </div>
+                                </div>
+                              )}
                             </>
                           )}
 
                           <div className="answer-actions">
+                            {!message.error && message.sourceQuestion && (
+                              <button
+                                onClick={() =>
+                                  sendQuestion(message.sourceQuestion, {
+                                    bypassCache: true,
+                                  })
+                                }
+                                disabled={loading}
+                                title="Re-run investigation bypassing cache"
+                              >
+                                <RefreshCw size={15} />
+                                Fresh run
+                              </button>
+                            )}
+
                             {!message.error && (
                               <button
                                 onClick={() => exportReport(message, index)}

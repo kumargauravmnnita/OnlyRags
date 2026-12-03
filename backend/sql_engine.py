@@ -1,6 +1,8 @@
+import copy
 import os
 import re
 import sqlite3
+import threading
 from pathlib import Path
 
 # Locate the SQLite database (supports MWI_DATASET_DIR override for deployment)
@@ -49,8 +51,22 @@ def get_connection():
     return connection
 
 
+_schema_lock = threading.Lock()
+_schema_cache: dict[str, dict] = {}
+
+
+def clear_schema_cache():
+    """Clear the cached SQLite schema."""
+    with _schema_lock:
+        _schema_cache.clear()
+
+
 def get_schema():
-    """Return all tables, columns and primary keys."""
+    """Return all tables, columns and primary keys (cached per DB path)."""
+    cache_key = str(DB_PATH)
+    with _schema_lock:
+        if cache_key in _schema_cache:
+            return copy.deepcopy(_schema_cache[cache_key])
 
     connection = get_connection()
 
@@ -83,6 +99,9 @@ def get_schema():
                 })
 
             schema[table_name] = columns
+
+        with _schema_lock:
+            _schema_cache[cache_key] = copy.deepcopy(schema)
 
         return schema
 

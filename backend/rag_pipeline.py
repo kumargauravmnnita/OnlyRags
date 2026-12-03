@@ -1,9 +1,28 @@
 import json
 import re
+import threading
+import time
 
-from vector_store import search_chunks, get_collection
-from sql_engine import get_schema, execute_readonly_query
+from vector_store import (
+    search_chunks,
+    get_collection,
+    embed_text,
+    get_embedding_cache_stats,
+    clear_embedding_cache,
+)
+from sql_engine import get_schema, execute_readonly_query, clear_schema_cache
 from llm_client import generate_text
+from query_cache import QueryCache
+
+query_cache = QueryCache(embed_fn=embed_text)
+
+_telemetry_lock = threading.Lock()
+_telemetry = {
+    "total_queries": 0,
+    "cache_hits": 0,
+    "llm_calls_saved": 0,
+    "total_latency_ms": 0.0,
+}
 
 
 # =====================================================
@@ -980,6 +999,97 @@ def verify_grounding(answer: str, sql_results: list, document_results: list) -> 
     }
 
 
+def generate_suggested_followups(
+    question: str,
+    answer: str,
+    sources: list[dict],
+) -> list[str]:
+    """
+    Deterministically generate up to 3 contextual follow-up investigation
+    prompts from retrieved entities and source types (zero extra LLM cost).
+    """
+    q_lower = question.lower()
+    combined_text = f"{question}\n{answer}"
+    entities = extract_entity_ids(combined_text)
+    source_types = {s.get("source_type") for s in sources}
+
+    suggestions: list[str] = []
+
+    def _add(prompt: str) -> None:
+        if prompt not in suggestions and prompt.lower() != q_lower:
+            suggestions.append(prompt)
+
+    for eid in entities:
+        if eid.startswith("CR-") and "email" not in q_lower and "slack" not in q_lower:
+            _add(f"Check emails and Slack messages mentioning {eid}.")
+        elif eid.startswith("EMP-") and "approv" not in q_lower:
+            _add(f"What approvals, overrides, or incidents involve {eid}?")
+        elif eid.startswith("PAY-") and "approv" not in q_lower:
+            _add(f"Who approved {eid} and were any policy exceptions raised?")
+        elif eid.startswith("INC-"):
+            _add(f"Which logs, Slack threads, and postmortems relate to {eid}?")
+        elif eid.startswith("DMCA-"):
+            _add(f"What is the repeat-infringer status for {eid}?")
+        if len(suggestions) >= 3:
+            break
+
+    if len(suggestions) < 3 and "Database" in source_types and "Document" not in source_types:
+        _add("Which MWI policy or compliance standard governs this case?")
+    if len(suggestions) < 3 and ("Email" in source_types or "Slack" in source_types) and "Log" not in source_types:
+        _add("Are there any system or audit log entries corroborating this?")
+
+    return suggestions[:3]
+
+
+def _record_telemetry(cache_hit: bool, total_ms: float, saved_llm_calls: int = 0) -> None:
+    with _telemetry_lock:
+        _telemetry["total_queries"] += 1
+        if cache_hit:
+            _telemetry["cache_hits"] += 1
+            _telemetry["llm_calls_saved"] += saved_llm_calls
+        _telemetry["total_latency_ms"] += total_ms
+
+
+def get_pipeline_cache_stats() -> dict:
+    """Return combined embedding cache, query cache, and pipeline telemetry."""
+    with _telemetry_lock:
+        total_q = _telemetry["total_queries"]
+        avg_latency = (
+            round(_telemetry["total_latency_ms"] / total_q, 1)
+            if total_q > 0
+            else 0.0
+        )
+        telemetry = {
+            "total_queries": total_q,
+            "cache_hits": _telemetry["cache_hits"],
+            "llm_calls_saved": _telemetry["llm_calls_saved"],
+            "avg_latency_ms": avg_latency,
+        }
+
+    return {
+        "embedding_cache": get_embedding_cache_stats(),
+        "query_cache": query_cache.stats(),
+        "telemetry": telemetry,
+    }
+
+
+def clear_all_caches(target: str = "all") -> dict:
+    """Clear 'query', 'embedding', or 'all' caches and return updated stats."""
+    if target in ("all", "query"):
+        query_cache.clear()
+    if target in ("all", "embedding"):
+        clear_embedding_cache()
+    if target == "all":
+        clear_schema_cache()
+        with _telemetry_lock:
+            _telemetry["total_queries"] = 0
+            _telemetry["cache_hits"] = 0
+            _telemetry["llm_calls_saved"] = 0
+            _telemetry["total_latency_ms"] = 0.0
+
+    return get_pipeline_cache_stats()
+
+
 # =====================================================
 # 12. MAIN RAG PIPELINE
 # =====================================================
@@ -988,28 +1098,62 @@ def ask_question(
     question: str,
     top_k: int = 8,
     history: list[dict] | None = None,
+    use_cache: bool = True,
 ):
     """
     Complete investigation pipeline with hybrid search, multi-document
-    expansion, email/Slack/log context, SQL routing, and conversation memory.
+    expansion, email/Slack/log context, SQL routing, conversation memory,
+    and two-tier embedding + query caching.
     """
     if not isinstance(question, str) or not question.strip():
         raise ValueError("Please enter a valid question.")
 
+    t_start = time.perf_counter()
     question = question.strip()
+
+    if use_cache:
+        cached, cache_status, matched_q = query_cache.get(
+            question,
+            history=history,
+            top_k=top_k,
+        )
+        if cached is not None:
+            total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+            saved_calls = 2 if cached.get("sql_results", 0) > 0 else 1
+            _record_telemetry(
+                cache_hit=True,
+                total_ms=total_ms,
+                saved_llm_calls=saved_calls,
+            )
+            cached["question"] = question
+            cached["cache_status"] = cache_status
+            cached["matched_cached_question"] = matched_q
+            cached["latency_ms"] = {
+                "total_ms": total_ms,
+                "retrieval_ms": 0.0,
+                "sql_ms": 0.0,
+                "llm_ms": 0.0,
+            }
+            print(f"\nQUERY CACHE {cache_status.upper()} ({total_ms}ms)")
+            return cached
+
     search_query = build_search_query(question, history)
 
     # STEP 1: DOCUMENT SEARCH + CONTEXTUAL EXPANSION
     print("\nSTEP 1: SEARCHING DOCUMENTS...")
+    t_ret = time.perf_counter()
     document_results = retrieve_document_evidence(
         search_query,
         top_k=top_k,
     )
+    retrieval_ms = round((time.perf_counter() - t_ret) * 1000, 1)
     print("Document results:", len(document_results))
 
     # STEP 2: SQL RETRIEVAL
     print("\nSTEP 2: CHECKING SQL DATABASE...")
+    t_sql = time.perf_counter()
     sql_results, sql_error = retrieve_sql_evidence(question, history=history)
+    sql_ms = round((time.perf_counter() - t_sql) * 1000, 1)
     print("SQL results:", len(sql_results))
     if sql_error:
         print("SQL retrieval warning:", sql_error)
@@ -1032,7 +1176,9 @@ def ask_question(
 
     # STEP 4: HANDLE NO EVIDENCE
     if not evidence_sections:
-        return {
+        total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+        _record_telemetry(cache_hit=False, total_ms=total_ms)
+        empty_result = {
             "question": question,
             "answer": (
                 "I could not find sufficient evidence "
@@ -1044,7 +1190,19 @@ def ask_question(
             "document_results": len(document_results),
             "sql_results": len(sql_results),
             "sql_error": sql_error,
+            "cache_status": "miss" if use_cache else "bypassed",
+            "matched_cached_question": None,
+            "latency_ms": {
+                "total_ms": total_ms,
+                "retrieval_ms": retrieval_ms,
+                "sql_ms": sql_ms,
+                "llm_ms": 0.0,
+            },
+            "suggested_followups": [],
         }
+        if use_cache:
+            query_cache.put(question, empty_result, history=history, top_k=top_k)
+        return empty_result
 
     context = "\n\n".join(evidence_sections)
 
@@ -1110,12 +1268,14 @@ INSTRUCTIONS:
 Write a clear and structured investigation answer. If multiple source types (Database, Policy/Docs, Emails, Slack, Logs) corroborate the findings, include a concise **Supporting Evidence** section citing each relevant source type.
 """
 
+    t_llm = time.perf_counter()
     answer = generate_text(
         prompt,
         system_instruction=SYSTEM_INSTRUCTIONS,
         temperature=0.1,
         max_output_tokens=3000,
     )
+    llm_ms = round((time.perf_counter() - t_llm) * 1000, 1)
 
     # STEP 6: PREPARE ACTUAL SOURCE DETAILS & GROUNDING CHECK
     used_citations, sources = prepare_source_details(
@@ -1125,6 +1285,9 @@ Write a clear and structured investigation answer. If multiple source types (Dat
         all_citations,
     )
     grounding = verify_grounding(answer, sql_results, document_results)
+    suggested_followups = generate_suggested_followups(question, answer, sources)
+    total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+    _record_telemetry(cache_hit=False, total_ms=total_ms)
 
     print("\nCITATIONS USED:", len(used_citations))
     print("SOURCE DETAILS PREPARED:", len(sources))
@@ -1133,7 +1296,7 @@ Write a clear and structured investigation answer. If multiple source types (Dat
         f"({grounding['verified_claims']}/{grounding['total_claims']})"
     )
 
-    return {
+    result = {
         "question": question,
         "answer": answer,
         "citations": used_citations,
@@ -1142,4 +1305,18 @@ Write a clear and structured investigation answer. If multiple source types (Dat
         "sql_results": len(sql_results),
         "sql_error": sql_error,
         "grounding": grounding,
+        "cache_status": "miss" if use_cache else "bypassed",
+        "matched_cached_question": None,
+        "latency_ms": {
+            "total_ms": total_ms,
+            "retrieval_ms": retrieval_ms,
+            "sql_ms": sql_ms,
+            "llm_ms": llm_ms,
+        },
+        "suggested_followups": suggested_followups,
     }
+
+    if use_cache:
+        query_cache.put(question, result, history=history, top_k=top_k)
+
+    return result

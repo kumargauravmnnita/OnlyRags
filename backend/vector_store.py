@@ -1,9 +1,12 @@
 from pathlib import Path
 import json
 import hashlib
+import threading
 
 import chromadb
 from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
+
+from embedding_cache import CachedEmbeddingFunction, EmbeddingCache
 
 # Where our vector database will be stored
 DB_PATH = Path(__file__).resolve().parents[1] / "chroma_db"
@@ -11,8 +14,16 @@ DB_PATH = Path(__file__).resolve().parents[1] / "chroma_db"
 # Name of our collection
 COLLECTION_NAME = "mwi_knowledge"
 
-# Embedding model
-embedding_function = DefaultEmbeddingFunction()
+# Cached embedding model (L1 in-memory LRU + L2 SQLite persistence)
+_base_embedding_function = DefaultEmbeddingFunction()
+embedding_cache = EmbeddingCache(model_name="default")
+embedding_function = CachedEmbeddingFunction(
+    _base_embedding_function,
+    cache=embedding_cache,
+)
+
+_client_lock = threading.Lock()
+_chroma_client = None
 
 
 def get_collection():
@@ -20,10 +31,14 @@ def get_collection():
     Open the persistent ChromaDB database
     and return our knowledge collection.
     """
+    global _chroma_client
 
-    client = chromadb.PersistentClient(
-        path=str(DB_PATH)
-    )
+    with _client_lock:
+        if _chroma_client is None:
+            _chroma_client = chromadb.PersistentClient(
+                path=str(DB_PATH)
+            )
+        client = _chroma_client
 
     collection = client.get_or_create_collection(
         name=COLLECTION_NAME,
@@ -32,6 +47,21 @@ def get_collection():
     )
 
     return collection
+
+
+def embed_text(text: str) -> list[float]:
+    """Compute or retrieve a cached embedding vector for a single string."""
+    return embedding_function([text])[0]
+
+
+def get_embedding_cache_stats() -> dict:
+    """Return embedding cache hit/miss and size metrics."""
+    return embedding_cache.stats()
+
+
+def clear_embedding_cache() -> None:
+    """Clear L1 and L2 embedding caches."""
+    embedding_cache.clear()
 
 
 def clean_metadata(metadata):
