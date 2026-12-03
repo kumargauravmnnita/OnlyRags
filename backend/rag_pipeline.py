@@ -1044,7 +1044,7 @@ Write a clear and structured investigation answer. If multiple source types (Dat
         prompt,
         system_instruction=SYSTEM_INSTRUCTIONS,
         temperature=0.1,
-        max_output_tokens=1800,
+        max_output_tokens=3000,
     )
 
     # STEP 6: PREPARE ACTUAL SOURCE DETAILS
