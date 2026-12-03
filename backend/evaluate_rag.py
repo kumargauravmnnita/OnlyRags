@@ -214,7 +214,9 @@ EVAL_QUESTIONS = [
 
 def run_rag_evaluation() -> list[dict]:
     eval_results = []
-    for item in EVAL_QUESTIONS:
+    for idx, item in enumerate(EVAL_QUESTIONS):
+        if idx > 0:
+            time.sleep(6)
         start = time.time()
         try:
             res = ask_question(item["question"])

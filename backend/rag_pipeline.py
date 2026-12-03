@@ -89,6 +89,10 @@ RULES:
 11. If conversation history is provided, resolve pronouns
     or references (e.g. "that creator", "who approved it")
     using the prior turns.
+12. For broad/exploratory questions (e.g. "recent incidents",
+    "employees involved in incidents or fraud"), avoid overly
+    narrow LIKE filters on title or reason; return recent rows
+    (ORDER BY date/ID DESC LIMIT 30) joined with employees.
 
 Return ONLY valid JSON.
 

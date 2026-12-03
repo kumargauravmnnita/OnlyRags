@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from pathlib import Path
 
@@ -73,7 +74,14 @@ def generate_text(
         except Exception as error:
             last_error = error
             if attempt < max_retries - 1 and _is_transient_error(error):
-                delay = 1.5 * (2 ** attempt)
+                delay = 2.0 * (2 ** attempt)
+                retry_match = re.search(
+                    r"retry in (\d+(?:\.\d+)?)s",
+                    str(error),
+                    re.IGNORECASE,
+                )
+                if retry_match:
+                    delay = min(25.0, float(retry_match.group(1)) + 1.0)
                 print(
                     f"Gemini transient error ({type(error).__name__}), "
                     f"retrying in {delay:.1f}s..."
