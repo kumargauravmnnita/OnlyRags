@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Children, cloneElement, isValidElement, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
 import {
@@ -20,6 +20,7 @@ import {
   RotateCcw,
   Maximize2,
   Minimize2,
+  Download,
 } from "lucide-react";
 
 import "./App.css";
@@ -28,6 +29,7 @@ const API_BASE = (
   import.meta.env.VITE_API_URL || "http://127.0.0.1:8000"
 ).replace(/\/+$/, "");
 const API_URL = `${API_BASE}/api/chat`;
+const HEALTH_URL = `${API_BASE}/health`;
 
 const suggestions = [
   {
@@ -74,6 +76,195 @@ function getSourceIcon(type) {
   return FileText;
 }
 
+function findMatchingSource(citationToken, sources = []) {
+  const exact = sources.find((s) => s.citation === citationToken);
+  if (exact) return exact;
+
+  // Handle combined citations like [DOC: a.pdf#p1, DOC: a.pdf#p2]
+  const inner = citationToken.slice(1, -1);
+  const firstRef = inner.split(",")[0]?.trim();
+  if (!firstRef) return null;
+
+  const prefixMatch = citationToken.match(/^\[(SQL|DOC|LOG|EMAIL|SLACK):/);
+  const candidate = firstRef.includes(":")
+    ? `[${firstRef}]`
+    : prefixMatch
+      ? `[${prefixMatch[1]}: ${firstRef}]`
+      : null;
+
+  return candidate ? sources.find((s) => s.citation === candidate) || null : null;
+}
+
+function renderTextWithCitations(text, sources, activeCitation, onOpenSource) {
+  const regex = /(\[(?:SQL|DOC|LOG|EMAIL|SLACK):\s*[^\]]+\])/g;
+  const parts = text.split(regex);
+  if (parts.length === 1) return text;
+
+  return parts.map((part, idx) => {
+    if (!part) return null;
+    if (regex.test(part)) {
+      regex.lastIndex = 0;
+      const matched = findMatchingSource(part, sources);
+      if (matched) {
+        const type = getSourceType(matched.citation).toLowerCase();
+        const isActive = activeCitation === matched.citation;
+        return (
+          <button
+            key={`cite-${idx}`}
+            type="button"
+            className={`inline-citation-pill ${type} ${isActive ? "active" : ""}`}
+            onClick={() => onOpenSource(matched)}
+            title="Inspect original evidence"
+          >
+            {part}
+          </button>
+        );
+      }
+    }
+    regex.lastIndex = 0;
+    return part;
+  });
+}
+
+function decorateChildren(children, sources, activeCitation, onOpenSource) {
+  return Children.map(children, (child) => {
+    if (typeof child === "string") {
+      return renderTextWithCitations(child, sources, activeCitation, onOpenSource);
+    }
+    if (isValidElement(child) && child.props?.children) {
+      return cloneElement(child, {
+        ...child.props,
+        children: decorateChildren(
+          child.props.children,
+          sources,
+          activeCitation,
+          onOpenSource,
+        ),
+      });
+    }
+    return child;
+  });
+}
+
+function parseKeyValueLines(content, bodyMarker) {
+  const lines = content.split("\n");
+  const meta = [];
+  let bodyStart = -1;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (bodyMarker && line.trim().startsWith(bodyMarker)) {
+      bodyStart = i + 1;
+      break;
+    }
+    const sep = line.indexOf(":");
+    if (sep > 0 && sep < 28) {
+      const key = line.slice(0, sep).trim();
+      const val = line.slice(sep + 1).trim();
+      if (key && val) {
+        meta.push({ key, val });
+      }
+    }
+  }
+
+  const body =
+    bodyStart >= 0 ? lines.slice(bodyStart).join("\n").trim() : content;
+  return { meta, body };
+}
+
+function tryParseJsonObject(text) {
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function StructuredSourcePreview({ source }) {
+  const parsedDb =
+    source.source_type === "database"
+      ? tryParseJsonObject(source.content)
+      : null;
+
+  if (parsedDb) {
+    const entries = Object.entries(parsedDb);
+    return (
+      <div className="evidence-kv-wrap">
+        <table className="evidence-kv-table">
+          <tbody>
+            {entries.map(([key, val]) => (
+              <tr key={key}>
+                <th>{key}</th>
+                <td>{val === null || val === undefined ? "—" : String(val)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+
+  if (source.source_type === "email") {
+    const { meta, body } = parseKeyValueLines(source.content, "Email Body:");
+    if (meta.length > 0) {
+      return (
+        <div className="structured-comm-preview">
+          <div className="structured-meta-grid">
+            {meta.slice(0, 7).map((item) => (
+              <div key={item.key} className="structured-meta-row">
+                <span>{item.key}</span>
+                <strong>{item.val}</strong>
+              </div>
+            ))}
+          </div>
+          <pre>{body}</pre>
+        </div>
+      );
+    }
+  }
+
+  if (source.source_type === "slack") {
+    const { meta, body } = parseKeyValueLines(source.content, "Message:");
+    if (meta.length > 0) {
+      return (
+        <div className="structured-comm-preview">
+          <div className="structured-meta-grid">
+            {meta
+              .filter((m) =>
+                ["Channel", "User", "Employee ID", "User Role", "Timestamp"].includes(
+                  m.key,
+                ),
+              )
+              .map((item) => (
+                <div key={item.key} className="structured-meta-row">
+                  <span>{item.key}</span>
+                  <strong>{item.val}</strong>
+                </div>
+              ))}
+          </div>
+          <pre>{body}</pre>
+        </div>
+      );
+    }
+  }
+
+  return (
+    <pre
+      className={
+        source.source_type === "database" || source.source_type === "log"
+          ? "mono-preview"
+          : ""
+      }
+    >
+      {source.content}
+    </pre>
+  );
+}
+
 // =====================================================
 // MAIN APPLICATION
 // =====================================================
@@ -84,13 +275,21 @@ function App() {
   const [question, setQuestion] = useState("");
   const [loading, setLoading] = useState(false);
 
-  // Selected source in the evidence panel
+  // Selected source & message sync in the evidence panel
   const [activeSource, setActiveSource] = useState(null);
+  const [selectedMsgIndex, setSelectedMsgIndex] = useState(null);
   const [expandedSource, setExpandedSource] = useState(false);
 
   // Copy button states
   const [copiedMsgIndex, setCopiedMsgIndex] = useState(null);
   const [copiedSourceRef, setCopiedSourceRef] = useState(false);
+
+  // Live backend health status
+  const [health, setHealth] = useState({
+    status: "checking",
+    chromaVectors: null,
+    sqliteReady: false,
+  });
 
   // References
   const inputRef = useRef(null);
@@ -99,10 +298,57 @@ function App() {
   // Whether the user has started a conversation
   const started = messages.length > 0;
 
-  // Find the latest non-error AI response (or latest AI response)
-  const latestAnswer = [...messages]
-    .reverse()
-    .find((message) => message.role === "assistant" && !message.error);
+  // Latest non-error AI response
+  let latestAnswerIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].role === "assistant" && !messages[i].error) {
+      latestAnswerIndex = i;
+      break;
+    }
+  }
+  const latestAnswer =
+    latestAnswerIndex >= 0 ? messages[latestAnswerIndex] : null;
+
+  // Synced sidebar message (falls back to latestAnswer)
+  const displayedMsgIndex =
+    selectedMsgIndex !== null &&
+    messages[selectedMsgIndex]?.role === "assistant" &&
+    !messages[selectedMsgIndex]?.error
+      ? selectedMsgIndex
+      : latestAnswerIndex;
+  const displayedAnswer =
+    displayedMsgIndex >= 0 ? messages[displayedMsgIndex] : null;
+
+  // Poll backend /health once on mount
+  useEffect(() => {
+    let cancelled = false;
+    async function checkHealth() {
+      try {
+        const res = await fetch(HEALTH_URL);
+        if (!res.ok) throw new Error("Unhealthy");
+        const data = await res.json();
+        if (!cancelled) {
+          setHealth({
+            status: "online",
+            chromaVectors: data.chroma_vectors ?? null,
+            sqliteReady: Boolean(data.sqlite_ready),
+          });
+        }
+      } catch {
+        if (!cancelled) {
+          setHealth({
+            status: "offline",
+            chromaVectors: null,
+            sqliteReady: false,
+          });
+        }
+      }
+    }
+    checkHealth();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Automatically scroll to the latest message
   useEffect(() => {
@@ -120,7 +366,6 @@ function App() {
 
     if (!text || loading) return;
 
-    // Build conversation history from prior non-error turns
     const historyPayload = messages
       .filter((msg) => !msg.error && msg.content)
       .slice(-10)
@@ -129,12 +374,11 @@ function App() {
         content: msg.content,
       }));
 
-    // Clear input and previously selected source
     setQuestion("");
     setActiveSource(null);
+    setSelectedMsgIndex(null);
     setExpandedSource(false);
 
-    // Display user question immediately
     setMessages((previous) => [
       ...previous,
       {
@@ -165,7 +409,6 @@ function App() {
         );
       }
 
-      // Save answer, citations and actual source evidence
       setMessages((previous) => [
         ...previous,
         {
@@ -180,7 +423,6 @@ function App() {
         },
       ]);
     } catch (error) {
-      // Handle backend or network errors
       setMessages((previous) => [
         ...previous,
         {
@@ -200,33 +442,22 @@ function App() {
     }
   }
 
-  // =====================================================
-  // HANDLE INPUT SUBMISSION
-  // =====================================================
-
   function handleSubmit(event) {
     event.preventDefault();
     sendQuestion(question);
   }
 
-  // =====================================================
-  // START NEW CHAT
-  // =====================================================
-
   function startNewChat() {
     setMessages([]);
     setQuestion("");
     setActiveSource(null);
+    setSelectedMsgIndex(null);
     setExpandedSource(false);
 
     setTimeout(() => {
       inputRef.current?.focus();
     }, 50);
   }
-
-  // =====================================================
-  // COPY HELPERS
-  // =====================================================
 
   async function copyAnswer(text, index) {
     try {
@@ -252,12 +483,53 @@ function App() {
     }
   }
 
-  // =====================================================
-  // OPEN SOURCE DETAILS
-  // =====================================================
+  function exportReport(message, index) {
+    const prevUser =
+      index > 0 && messages[index - 1]?.role === "user"
+        ? messages[index - 1].content
+        : "Investigation Query";
 
-  function openSource(source) {
+    const sourcesSection = (message.sources || [])
+      .map(
+        (s) =>
+          `### ${s.citation} (${s.source_type.toUpperCase()})\n**Title:** ${s.title}\n\n\`\`\`\n${s.content}\n\`\`\``,
+      )
+      .join("\n\n");
+
+    const markdown = [
+      "# OnlyRags Investigation Report",
+      "",
+      `**Generated:** ${new Date().toISOString()}`,
+      `**Document chunks inspected:** ${message.documentResults ?? 0}`,
+      `**SQL records retrieved:** ${message.sqlResults ?? 0}`,
+      `**Unique cited sources:** ${message.sources?.length ?? 0}`,
+      "",
+      "## Question",
+      prevUser,
+      "",
+      "## Grounded Answer",
+      message.content,
+      "",
+      "## Cited Evidence",
+      sourcesSection || "_No cited sources._",
+    ].join("\n");
+
+    const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `onlyrags-report-${Date.now()}.md`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function openSource(source, msgIndex = null) {
     setActiveSource(source);
+    if (msgIndex !== null) {
+      setSelectedMsgIndex(msgIndex);
+    }
     setCopiedSourceRef(false);
   }
 
@@ -284,9 +556,13 @@ function App() {
         </button>
 
         <div className="header-right">
-          <span className="workspace-label">
-            <span className="status-dot" />
-            AI Investigation Assistant
+          <span className={`workspace-label ${health.status}`}>
+            <span className={`status-dot ${health.status}`} />
+            {health.status === "online" && health.chromaVectors !== null
+              ? `${health.chromaVectors.toLocaleString()} vectors${health.sqliteReady ? " • SQLite ready" : ""}`
+              : health.status === "offline"
+                ? "Backend offline"
+                : "AI Investigation Assistant"}
           </span>
 
           {started && (
@@ -443,7 +719,32 @@ function App() {
                           </div>
 
                           <div className="answer-content">
-                            <ReactMarkdown>{message.content}</ReactMarkdown>
+                            <ReactMarkdown
+                              components={{
+                                p: ({ children }) => (
+                                  <p>
+                                    {decorateChildren(
+                                      children,
+                                      message.sources,
+                                      activeSource?.citation,
+                                      (src) => openSource(src, index),
+                                    )}
+                                  </p>
+                                ),
+                                li: ({ children }) => (
+                                  <li>
+                                    {decorateChildren(
+                                      children,
+                                      message.sources,
+                                      activeSource?.citation,
+                                      (src) => openSource(src, index),
+                                    )}
+                                  </li>
+                                ),
+                              }}
+                            >
+                              {message.content}
+                            </ReactMarkdown>
                           </div>
 
                           {message.error && message.retryQuestion && (
@@ -496,11 +797,14 @@ function App() {
                                           key={`${source.citation}-${sourceIndex}`}
                                           className={`citation-chip ${
                                             activeSource?.citation ===
-                                            source.citation
+                                              source.citation &&
+                                            displayedMsgIndex === index
                                               ? "active-chip"
                                               : ""
                                           }`}
-                                          onClick={() => openSource(source)}
+                                          onClick={() =>
+                                            openSource(source, index)
+                                          }
                                           title="View original evidence"
                                         >
                                           <span
@@ -519,6 +823,16 @@ function App() {
                           )}
 
                           <div className="answer-actions">
+                            {!message.error && (
+                              <button
+                                onClick={() => exportReport(message, index)}
+                                title="Export Markdown report"
+                              >
+                                <Download size={15} />
+                                Export report
+                              </button>
+                            )}
+
                             <button
                               onClick={() =>
                                 copyAnswer(message.content, index)
@@ -599,13 +913,30 @@ function App() {
                   <FileText size={19} />
                 </div>
 
-                <div>
+                <div className="sources-heading-text">
                   <h3>Evidence & sources</h3>
-                  <p>References from the latest answer</p>
+                  <p>
+                    {displayedMsgIndex !== latestAnswerIndex &&
+                    displayedAnswer
+                      ? `Viewing turn #${Math.floor(displayedMsgIndex / 2) + 1}`
+                      : "References from the latest answer"}
+                  </p>
                 </div>
+
+                {displayedMsgIndex !== latestAnswerIndex && latestAnswer && (
+                  <button
+                    className="jump-latest-btn"
+                    onClick={() => {
+                      setSelectedMsgIndex(null);
+                      setActiveSource(null);
+                    }}
+                  >
+                    Latest
+                  </button>
+                )}
               </div>
 
-              {latestAnswer ? (
+              {displayedAnswer ? (
                 <>
                   {/* Source statistics */}
                   <div className="source-stats">
@@ -613,7 +944,7 @@ function App() {
                       <FileText size={17} />
 
                       <div>
-                        <strong>{latestAnswer.documentResults ?? 0}</strong>
+                        <strong>{displayedAnswer.documentResults ?? 0}</strong>
                         <span>Document chunks</span>
                       </div>
                     </div>
@@ -622,7 +953,7 @@ function App() {
                       <Database size={17} />
 
                       <div>
-                        <strong>{latestAnswer.sqlResults ?? 0}</strong>
+                        <strong>{displayedAnswer.sqlResults ?? 0}</strong>
                         <span>SQL records</span>
                       </div>
                     </div>
@@ -631,13 +962,13 @@ function App() {
                   {/* Source list heading */}
                   <div className="sources-list-heading">
                     <strong>Unique cited references</strong>
-                    <span>{latestAnswer.sources?.length ?? 0}</span>
+                    <span>{displayedAnswer.sources?.length ?? 0}</span>
                   </div>
 
                   {/* Actual sources */}
-                  {latestAnswer.sources?.length > 0 ? (
+                  {displayedAnswer.sources?.length > 0 ? (
                     <div className="sources-list">
-                      {latestAnswer.sources.map((source, index) => {
+                      {displayedAnswer.sources.map((source, index) => {
                         const type = getSourceType(source.citation);
                         const Icon = getSourceIcon(type);
 
@@ -649,7 +980,9 @@ function App() {
                                 : ""
                             }`}
                             key={`${source.citation}-${index}`}
-                            onClick={() => openSource(source)}
+                            onClick={() =>
+                              openSource(source, displayedMsgIndex)
+                            }
                           >
                             <span
                               className={`source-type-icon ${type.toLowerCase()}`}
@@ -739,16 +1072,7 @@ function App() {
                         <small>{activeSource.filename}</small>
                       )}
 
-                      <pre
-                        className={
-                          activeSource.source_type === "database" ||
-                          activeSource.source_type === "log"
-                            ? "mono-preview"
-                            : ""
-                        }
-                      >
-                        {activeSource.content}
-                      </pre>
+                      <StructuredSourcePreview source={activeSource} />
 
                       <button
                         className="source-close-button"
