@@ -1,9 +1,13 @@
+import os
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from rag_pipeline import ask_question
+from vector_store import get_collection
+from sql_engine import DB_PATH
 
 
 # =====================================================
@@ -13,7 +17,7 @@ from rag_pipeline import ask_question
 app = FastAPI(
     title="OnlyRags API",
     description="Enterprise Investigation Chatbot - RAG Quest 2026",
-    version="1.0.0"
+    version="1.1.0",
 )
 
 
@@ -21,118 +25,141 @@ app = FastAPI(
 # 2. CORS CONFIGURATION
 # =====================================================
 
-# Allows our future React frontend to communicate
-# with this backend during local development.
+_default_origins = "http://localhost:5173,http://127.0.0.1:5173"
+_allowed_origins = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", _default_origins).split(",")
+    if origin.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173"
-    ],
+    allow_origins=_allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"]
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
 )
 
 
 # =====================================================
-# 3. REQUEST MODEL
+# 3. REQUEST & RESPONSE MODELS
 # =====================================================
+
+class HistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=4000)
+
 
 class ChatRequest(BaseModel):
     question: str = Field(
         ...,
         min_length=1,
         max_length=2000,
-        description="The user's investigation question"
+        description="The user's investigation question",
+    )
+    history: list[HistoryMessage] = Field(
+        default_factory=list,
+        max_length=20,
+        description="Recent conversation turns for follow-up context",
     )
 
 
-# =====================================================
-# 4. RESPONSE MODEL
-# =====================================================
+class SourceDetail(BaseModel):
+    citation: str
+    source_type: str
+    title: str
+    filename: str | None = None
+    content: str
+
 
 class ChatResponse(BaseModel):
     question: str
     answer: str
     citations: list[str]
+    sources: list[SourceDetail] = Field(default_factory=list)
     document_results: int
     sql_results: int
     sql_error: str | None = None
 
 
 # =====================================================
-# 5. HOME ENDPOINT
+# 4. HOME & HEALTH ENDPOINTS
 # =====================================================
 
 @app.get("/")
 def home():
     return {
         "message": "OnlyRags Backend is running!",
-        "project": "RAG Quest 2026"
+        "project": "RAG Quest 2026",
     }
 
-
-# =====================================================
-# 6. HEALTH CHECK
-# =====================================================
 
 @app.get("/health")
 def health_check():
+    try:
+        vector_count = get_collection().count()
+    except Exception:
+        vector_count = -1
+
     return {
-        "status": "healthy"
+        "status": "healthy",
+        "chroma_vectors": vector_count,
+        "sqlite_ready": DB_PATH.is_file(),
     }
 
 
 # =====================================================
-# 7. CHAT ENDPOINT
+# 5. CHAT ENDPOINT
 # =====================================================
 
-@app.post(
-    "/api/chat",
-    response_model=ChatResponse
-)
+@app.post("/api/chat", response_model=ChatResponse)
 def chat(request: ChatRequest):
-    """
-    Receive a question from the frontend,
-    run the RAG pipeline and return the answer.
-    """
-
     question = request.question.strip()
 
     if not question:
         raise HTTPException(
             status_code=422,
-            detail="Question cannot be empty."
+            detail="Question cannot be empty.",
         )
 
+    history = [
+        {"role": msg.role, "content": msg.content}
+        for msg in request.history[-10:]
+    ]
+
     try:
+        result = ask_question(question, history=history)
 
-        # Connect to our complete RAG pipeline
-        result = ask_question(question)
-
-        # Return answer and source information
         return ChatResponse(
             question=result["question"],
             answer=result["answer"],
             citations=result["citations"],
+            sources=result.get("sources", []),
             document_results=result["document_results"],
             sql_results=result["sql_results"],
-            sql_error=result.get("sql_error")
+            sql_error=result.get("sql_error"),
         )
+
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error))
 
     except Exception as error:
+        print(f"Chat endpoint error: {type(error).__name__}: {error}")
+        err_text = str(error).lower()
 
-        # Print the actual error in the backend terminal
-        print(
-            f"Chat endpoint error: {type(error).__name__}: {error}"
-        )
+        if "429" in err_text or "quota" in err_text or "resource_exhausted" in err_text:
+            raise HTTPException(
+                status_code=429,
+                detail="Gemini API rate limit reached. Please wait a moment and try again.",
+            )
+
+        if "503" in err_text or "unavailable" in err_text:
+            raise HTTPException(
+                status_code=503,
+                detail="Gemini service is temporarily unavailable. Please try again shortly.",
+            )
 
         raise HTTPException(
             status_code=502,
-            detail=(
-                "The investigation service could not "
-                "complete your request. Please try again."
-            )
+            detail="The investigation service could not complete your request. Please try again.",
         )

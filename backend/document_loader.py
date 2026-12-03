@@ -1,55 +1,96 @@
 from pathlib import Path
-import pymupdf
+
+from pypdf import PdfReader
+
 
 def load_pdf(file_path: str | Path) -> list[dict]:
     """
-    Read a PDF and extract text from every page.
-    Each page is returned separately with its citation metadata.
+    Extract text from every page of a PDF.
+
+    Each page becomes one searchable record.
+
+    Citation format:
+        [DOC: filename.pdf#p1]
+        [DOC: filename.pdf#p2]
     """
 
     path = Path(file_path)
 
-    # Check whether the file exists
     if not path.is_file():
-        raise FileNotFoundError(f"PDF not found: {path}")
-
-    # Make sure the provided file is a PDF
-    if path.suffix.lower() != ".pdf":
-        raise ValueError("The provided file is not a PDF.")
-
-    pages = []
-
-    # Open the PDF safely
-    with pymupdf.open(path) as pdf:
-
-        # Read each page separately
-        for page_number, page in enumerate(pdf, start=1):
-
-            # Extract text from the current page
-            text = page.get_text("text").strip()
-
-            # Skip pages without extractable text
-            if not text:
-                continue
-
-            # Save extracted text and its original source
-            pages.append({
-                "text": text,
-
-                "metadata": {
-                    "source_type": "document",
-                    "format": "pdf",
-                    "filename": path.name,
-                    "page": page_number,
-                    "citation": (
-                        f"[DOC: {path.name}#p{page_number}]"
-                    )
-                }
-            })
-
-    if not pages:
-        raise ValueError(
-            f"No extractable text found in PDF: {path.name}"
+        raise FileNotFoundError(
+            f"PDF file not found: {path}"
         )
 
-    return pages
+    try:
+        reader = PdfReader(str(path))
+
+        # Handle encrypted PDFs when an empty password works.
+        if reader.is_encrypted:
+            try:
+                result = reader.decrypt("")
+
+                if not result:
+                    raise ValueError(
+                        f"PDF is password protected: {path.name}"
+                    )
+
+            except Exception as error:
+                raise ValueError(
+                    f"Could not decrypt PDF {path.name}: {error}"
+                ) from error
+
+    except Exception as error:
+        raise ValueError(
+            f"Could not open PDF {path.name}: {error}"
+        ) from error
+
+    records = []
+
+    for page_index, page in enumerate(reader.pages):
+
+        # Page numbers in citations start from 1.
+        page_number = page_index + 1
+
+        try:
+            text = page.extract_text() or ""
+
+        except Exception as error:
+            print(
+                f"WARNING: Could not extract page "
+                f"{page_number} from {path.name}: {error}"
+            )
+            continue
+
+        text = text.strip()
+
+        # Skip empty pages, but preserve their original
+        # page numbering for citations.
+        if not text:
+            print(
+                f"WARNING: Page {page_number} has no "
+                f"extractable text in {path.name}"
+            )
+            continue
+
+        citation = (
+            f"[DOC: {path.name}#p{page_number}]"
+        )
+
+        records.append({
+            "text": text,
+            "metadata": {
+                "source_type": "document",
+                "format": "pdf",
+                "filename": path.name,
+                "page": page_number,
+                "citation": citation
+            }
+        })
+
+    print(
+        f"Extracted {len(records)} text pages "
+        f"from {path.name} "
+        f"(total PDF pages: {len(reader.pages)})"
+    )
+
+    return records

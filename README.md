@@ -1,3 +1,135 @@
-# OnlyRags
+# OnlyRags — Enterprise Investigation Assistant
 
-An enterprise investigation chatbot powered by Hybrid RAG.
+OnlyRags is an evidence-backed enterprise investigation chatbot built for **RAG Quest 2026**. It unifies structured SQLite database lookups with semantic + keyword hybrid search across PDFs, DOCX documents, emails, email attachments, Slack threads, CSVs, JSONL audit logs, and system logs — returning grounded answers with clickable, inspectable citations.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U[React Frontend] -->|POST /api/chat + history| API[FastAPI Backend]
+    API --> RAG[RAG Pipeline]
+    RAG -->|Hybrid Search + Expansion| CHROMA[(ChromaDB Vector Index)]
+    RAG -->|Read-Only SQL Planner| SQL[(SQLite mwi_enterprise.db)]
+    RAG -->|Grounded Synthesis + Citations| GEMINI[Google Gemini API]
+    GEMINI -->|Cited Answer + Evidence| API
+    API -->|Answer + Clickable Sources| U
+```
+
+### Key Capabilities
+- **Pure-Python Document Ingestion**: Extracts all 20 PDFs (`pypdf`), all 5 DOCX files (`zipfile` + `xml.etree.ElementTree`, zero native `lxml` DLL dependency), TXT/Markdown, Emails + attachments, Slack messages/channels/users, JSONL cloud ACL audits, CSV payment/gifting logs, and `.log` files (**49,095** records, **0** missing citations).
+- **Hybrid Search & Contextual Expansion**: Combines ChromaDB semantic search (`all-MiniLM-L6-v2`) with exact entity-ID lookup (`CR-*`, `EMP-*`, `PAY-*`, `TXN-*`, etc.), relevance reranking, multi-document expansion, email thread retrieval, Slack thread context, and surrounding log line investigation.
+- **Read-Only SQLite Query Engine**: Uses `?mode=ro`, `PRAGMA query_only = ON`, parameterized queries, and strict `SELECT`/`WITH` validation with primary-key citation aliases (`cite_<table>`).
+- **Conversation Memory**: Sends recent turns from the frontend to resolve follow-up questions (e.g., *"Who approved it?"*).
+- **Interactive Evidence Panel**: Click any inline `[SQL: ...]`, `[DOC: ...]`, `[EMAIL: ...]`, `[SLACK: ...]`, or `[LOG: ...]` citation to inspect the original source record, copy the reference, or expand the preview.
+
+---
+
+## Project Structure
+
+```text
+OnlyRags/
+├── backend/
+│   ├── main.py                # FastAPI server (/health, /api/chat)
+│   ├── rag_pipeline.py        # Hybrid retrieval, SQL routing, citation extraction
+│   ├── llm_client.py          # Gemini client with 429/503 exponential backoff retry
+│   ├── sql_engine.py          # Strictly read-only SQLite query engine
+│   ├── vector_store.py        # Persistent ChromaDB upsert & search
+│   ├── build_index.py         # Full dataset ingestion + chunking + ChromaDB indexing
+│   ├── ingestion.py           # Unified dataset loader orchestrator
+│   ├── docx_loader.py         # Pure-Python DOCX loader (zipfile + ElementTree)
+│   ├── document_loader.py     # PDF loader (pypdf)
+│   ├── email_loader.py        # Email JSON loader
+│   ├── attachment_loader.py   # Email attachment loader
+│   ├── slack_loader.py        # Slack messages/channels/users loader
+│   ├── jsonl_loader.py        # JSONL audit log loader
+│   ├── csv_loader.py          # CSV log loader
+│   ├── log_loader.py          # .log line-by-line parser
+│   ├── text_loader.py         # .txt / .md loader
+│   ├── chunker.py             # Character-based text chunker (1800 chars, 250 overlap)
+│   ├── evaluate_rag.py        # Unit, security, vector search & E2E RAG evaluation
+│   └── requirements.txt       # Python dependencies
+├── frontend/
+│   ├── src/App.jsx            # React chat & evidence inspection UI
+│   ├── src/App.css            # Styling & responsive layout
+│   └── package.json           # Frontend dependencies
+├── .env.example               # Environment variable template
+└── .gitignore
+```
+
+---
+
+## Setup & Running Locally
+
+### 1. Environment Variables
+Copy `.env.example` to `.env` in the `OnlyRags/` root and set your Gemini API key:
+```bash
+cp .env.example .env
+```
+```env
+GEMINI_API_KEY=your_gemini_api_key_here
+# Optional:
+# GEMINI_MODEL=gemini-3.5-flash-lite
+# ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+```
+
+### 2. Backend Setup
+Ensure `mwi_dataset/` is located beside `OnlyRags/` (or set `MWI_DATASET_DIR=/path/to/mwi_dataset`).
+
+```bash
+pip install -r OnlyRags/backend/requirements.txt
+```
+
+Build the persistent ChromaDB vector index (idempotent `upsert`):
+```bash
+python OnlyRags/backend/build_index.py
+```
+
+Start the FastAPI server:
+```bash
+uvicorn main:app --app-dir OnlyRags/backend --host 127.0.0.1 --port 8000 --reload
+```
+
+### 3. Frontend Setup
+```bash
+cd OnlyRags/frontend
+npm install
+npm run dev
+```
+Open `http://localhost:5173` in your browser.
+
+---
+
+## Citation Format
+
+Every factual claim is grounded with exact source references:
+- **Database**: `[SQL: payouts:PAY-8801]`
+- **PDF Document**: `[DOC: Cloud_Configuration_Standard.pdf#p1]`
+- **DOCX Document**: `[DOC: Creator_Onboarding_Checklist.docx#paragraph-2]` or `#table-1-row-3`
+- **Email**: `[EMAIL: EML-0042]`
+- **Slack**: `[SLACK: MSG-0194]`
+- **Logs / CSV / JSONL**: `[LOG: auth_access.log:154]`
+
+---
+
+## Evaluation & Testing
+
+Run the unit, security, vector search, and end-to-end RAG evaluation suite:
+```bash
+python OnlyRags/backend/evaluate_rag.py
+```
+
+---
+
+## Deployment Notes
+
+- **Frontend (Vercel)**: Set `VITE_API_URL` to your deployed backend URL and run `npm run build` in `OnlyRags/frontend`.
+- **Backend (Render / Railway / VM)**:
+  - Mount persistent storage for `chroma_db/` and `mwi_dataset/`.
+  - Set `GEMINI_API_KEY`, `ALLOWED_ORIGINS` (your Vercel URL), and `MWI_DATASET_DIR`.
+  - Start with `uvicorn main:app --app-dir backend --host 0.0.0.0 --port $PORT`.
+
+## Known Limitations
+- Citation verification checks that every cited reference exists in the retrieved evidence pool, but does not run a separate entailment model on each sentence.
+- Deployment requires transferring or rebuilding `chroma_db/` and `mwi_enterprise.db` on the backend host because dataset and vector store files are excluded from Git.

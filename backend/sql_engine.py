@@ -1,14 +1,16 @@
+import os
 import re
 import sqlite3
 from pathlib import Path
 
-# Locate the SQLite database
-DB_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "mwi_dataset"
-    / "database"
-    / "mwi_enterprise.db"
+# Locate the SQLite database (supports MWI_DATASET_DIR override for deployment)
+_DATASET_ROOT = Path(
+    os.getenv(
+        "MWI_DATASET_DIR",
+        str(Path(__file__).resolve().parents[2] / "mwi_dataset"),
+    )
 )
+DB_PATH = _DATASET_ROOT / "database" / "mwi_enterprise.db"
 
 # Primary keys of our database tables
 PRIMARY_KEYS = {
@@ -124,6 +126,16 @@ def execute_readonly_query(
     ):
         raise ValueError(
             "Only SELECT queries are allowed"
+        )
+
+    # Reject dangerous SQLite operations even inside subqueries/CTEs
+    if re.search(
+        r"\b(ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|load_extension)\b",
+        cleaned_sql,
+        flags=re.IGNORECASE,
+    ):
+        raise ValueError(
+            "Unsafe SQL keyword detected; only read-only SELECT queries are allowed"
         )
 
     connection = get_connection()
