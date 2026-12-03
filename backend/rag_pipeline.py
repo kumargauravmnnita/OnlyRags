@@ -123,7 +123,12 @@ CITATION_PATTERN = re.compile(
 )
 
 ENTITY_ID_PATTERN = re.compile(
-    r"\b(?:CR|EMP|PAY|TXN|AG|DMCA|INC|PRJ|MSG|EML)-\d+\b",
+    r"\b(?:CR|EMP|PAY|TXN|AG|DMCA|INC|PRJ|MSG|EML|SL|EM)-\d+\b",
+    re.IGNORECASE,
+)
+
+BUCKET_OR_FILE_PATTERN = re.compile(
+    r"(?:s3://[a-zA-Z0-9._-]+|[a-zA-Z0-9_.-]+\.(?:tar\.gz|csv|pdf|docx|log|json))",
     re.IGNORECASE,
 )
 
@@ -304,28 +309,30 @@ def _score_candidate(
 def retrieve_document_evidence(
     question: str,
     top_k: int = 8,
-    max_expanded_docs: int = 3,
-    max_per_doc_chunks: int = 16,
-    max_total_chunks: int = 38,
-    max_context_chars: int = 38000,
+    max_expanded_docs: int = 2,
+    max_per_doc_chunks: int = 8,
+    max_total_chunks: int = 42,
+    max_context_chars: int = 42000,
 ):
     """
-    1. Hybrid search: semantic vector search + exact entity ID lookup.
+    1. Hybrid search: global semantic search + per-source-type semantic search
+       (document, email, slack, log) + exact entity ID / artifact lookup.
     2. Rerank candidates by semantic similarity + keyword/ID overlap.
-    3. Multi-document expansion: expand top matching DOCX/PDF files.
+    3. Multi-document expansion: expand top matching DOCX/PDF files (capped).
     4. Email thread retrieval: fetch sibling emails in the same thread_id.
     5. Slack context: fetch thread replies & surrounding channel messages.
     6. Log investigation: fetch surrounding log lines around top log hits.
-    7. Context budget: deduplicate and cap total chunks/characters.
+    7. Balanced context budget across all source types.
     """
     entity_ids = extract_entity_ids(question)
+    artifact_refs = list(dict.fromkeys(BUCKET_OR_FILE_PATTERN.findall(question)))
     keywords = extract_keywords(question)
 
     collection = get_collection()
     if collection.count() == 0:
         return []
 
-    # 1A. Semantic search (broad candidate pool)
+    # 1A. Global semantic search (broad candidate pool)
     semantic_hits = search_chunks(question, top_k=max(top_k * 3, 24))
 
     candidates: list[dict] = []
@@ -356,21 +363,38 @@ def retrieve_document_evidence(
     for item in semantic_hits:
         _add_candidate(item["text"], item["metadata"], item.get("distance"))
 
-    # 1B. Exact entity ID lookup across all sources (emails, Slack, logs, docs)
-    for eid in entity_ids[:3]:
+    # 1B. Source-balanced semantic search so logs, Slack, emails & docs
+    #     are never drowned out by one dominant source type.
+    for stype in ("document", "email", "slack", "log"):
+        try:
+            typed_res = collection.query(
+                query_texts=[question],
+                n_results=5,
+                where={"source_type": stype},
+            )
+            docs_list = (typed_res.get("documents") or [[]])[0]
+            metas_list = (typed_res.get("metadatas") or [[]])[0]
+            dists_list = (typed_res.get("distances") or [[]])[0]
+            for text, metadata, dist in zip(docs_list, metas_list, dists_list):
+                _add_candidate(text, metadata, distance=dist, boost=0.05)
+        except Exception as err:
+            print(f"Typed search warning ({stype}): {err}")
+
+    # 1C. Exact entity ID & artifact lookup across all sources
+    for token in (entity_ids[:3] + artifact_refs[:2]):
         try:
             exact = collection.get(
-                where_document={"$contains": eid},
-                limit=12,
+                where_document={"$contains": token},
+                limit=10,
                 include=["documents", "metadatas"],
             )
             for text, metadata in zip(
                 exact.get("documents") or [],
                 exact.get("metadatas") or [],
             ):
-                _add_candidate(text, metadata, distance=None, boost=0.15)
+                _add_candidate(text, metadata, distance=None, boost=0.18)
         except Exception as err:
-            print(f"Exact ID lookup warning ({eid}): {err}")
+            print(f"Exact lookup warning ({token}): {err}")
 
     if not candidates:
         return []
@@ -378,7 +402,7 @@ def retrieve_document_evidence(
     # 2. Rerank candidates
     candidates.sort(key=lambda item: item["score"], reverse=True)
 
-    # Start final list with top reranked hits
+    # Start final list with top global hits + top hits per source type
     final_results: list[dict] = []
     final_seen: set[str] = set()
 
@@ -390,8 +414,47 @@ def retrieve_document_evidence(
         final_results.append(item)
         return True
 
-    for item in candidates[: max(top_k + 4, 12)]:
+    for item in candidates[:10]:
         _add_final(item)
+
+    for stype in ("document", "email", "slack", "log"):
+        typed_top = [
+            c for c in candidates
+            if c.get("metadata", {}).get("source_type") == stype
+        ][:4]
+        for item in typed_top:
+            _add_final(item)
+
+    # Also extract entity IDs / s3 buckets discovered in top hits to pull
+    # corroborating logs/Slack/emails (e.g. CR-208 or s3://... found in a top email)
+    discovered_tokens: list[str] = []
+    for item in final_results[:8]:
+        for eid in extract_entity_ids(item["text"]):
+            if eid not in entity_ids and eid not in discovered_tokens:
+                discovered_tokens.append(eid)
+        for bref in BUCKET_OR_FILE_PATTERN.findall(item["text"]):
+            if bref not in artifact_refs and bref not in discovered_tokens:
+                discovered_tokens.append(bref)
+
+    for token in discovered_tokens[:2]:
+        try:
+            corrob = collection.get(
+                where_document={"$contains": token},
+                limit=8,
+                include=["documents", "metadatas"],
+            )
+            for text, metadata in zip(
+                corrob.get("documents") or [],
+                corrob.get("metadatas") or [],
+            ):
+                _add_final({
+                    "text": text,
+                    "metadata": metadata,
+                    "distance": None,
+                    "score": 0.72,
+                })
+        except Exception as err:
+            print(f"Corroborating lookup warning ({token}): {err}")
 
     # 3. Multi-document expansion (top matching DOCX/PDF files)
     expanded_filenames: list[str] = []
@@ -949,7 +1012,9 @@ INSTRUCTIONS:
    it appears in the SQL evidence.
 4. Use documents, emails, Slack messages and logs
    for supporting context.
-5. Consider all expanded document sections and threads.
+5. Synthesize and cite ALL relevant corroborating sources
+   (Database records, Policy Documents, Emails, Slack, and Logs)
+   when multiple source types support the investigation.
 6. Cite every factual claim using only the exact citations supplied.
 7. Do not invent citations or facts.
 8. If SQL retrieval failed, do not pretend that
