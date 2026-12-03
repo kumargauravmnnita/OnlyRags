@@ -310,9 +310,9 @@ def retrieve_document_evidence(
     question: str,
     top_k: int = 8,
     max_expanded_docs: int = 2,
-    max_per_doc_chunks: int = 8,
-    max_total_chunks: int = 42,
-    max_context_chars: int = 42000,
+    max_per_doc_chunks: int = 6,
+    max_total_chunks: int = 44,
+    max_context_chars: int = 44000,
 ):
     """
     1. Hybrid search: global semantic search + per-source-type semantic search
@@ -380,19 +380,19 @@ def retrieve_document_evidence(
         except Exception as err:
             print(f"Typed search warning ({stype}): {err}")
 
-    # 1C. Exact entity ID & artifact lookup across all sources
+    # 1C. Exact entity ID & artifact lookup ranked semantically across all sources
     for token in (entity_ids[:3] + artifact_refs[:2]):
         try:
-            exact = collection.get(
+            exact = collection.query(
+                query_texts=[question],
+                n_results=10,
                 where_document={"$contains": token},
-                limit=10,
-                include=["documents", "metadatas"],
             )
-            for text, metadata in zip(
-                exact.get("documents") or [],
-                exact.get("metadatas") or [],
-            ):
-                _add_candidate(text, metadata, distance=None, boost=0.18)
+            docs_list = (exact.get("documents") or [[]])[0]
+            metas_list = (exact.get("metadatas") or [[]])[0]
+            dists_list = (exact.get("distances") or [[]])[0]
+            for text, metadata, dist in zip(docs_list, metas_list, dists_list):
+                _add_candidate(text, metadata, distance=dist, boost=0.18)
         except Exception as err:
             print(f"Exact lookup warning ({token}): {err}")
 
@@ -426,7 +426,7 @@ def retrieve_document_evidence(
             _add_final(item)
 
     # Also extract entity IDs / s3 buckets discovered in top hits to pull
-    # corroborating logs/Slack/emails (e.g. CR-208 or s3://... found in a top email)
+    # corroborating logs/Slack/emails/docs (e.g. CR-208 or s3://... found in a top email)
     discovered_tokens: list[str] = []
     for item in final_results[:8]:
         for eid in extract_entity_ids(item["text"]):
@@ -437,24 +437,26 @@ def retrieve_document_evidence(
                 discovered_tokens.append(bref)
 
     for token in discovered_tokens[:2]:
-        try:
-            corrob = collection.get(
-                where_document={"$contains": token},
-                limit=8,
-                include=["documents", "metadatas"],
-            )
-            for text, metadata in zip(
-                corrob.get("documents") or [],
-                corrob.get("metadatas") or [],
-            ):
-                _add_final({
-                    "text": text,
-                    "metadata": metadata,
-                    "distance": None,
-                    "score": 0.72,
-                })
-        except Exception as err:
-            print(f"Corroborating lookup warning ({token}): {err}")
+        for stype in ("email", "slack", "log", "document"):
+            try:
+                corrob = collection.query(
+                    query_texts=[question],
+                    n_results=3,
+                    where={"source_type": stype},
+                    where_document={"$contains": token},
+                )
+                docs_list = (corrob.get("documents") or [[]])[0]
+                metas_list = (corrob.get("metadatas") or [[]])[0]
+                dists_list = (corrob.get("distances") or [[]])[0]
+                for text, metadata, dist in zip(docs_list, metas_list, dists_list):
+                    _add_final({
+                        "text": text,
+                        "metadata": metadata,
+                        "distance": dist,
+                        "score": 0.78,
+                    })
+            except Exception:
+                pass
 
     # 3. Multi-document expansion (top matching DOCX/PDF files)
     expanded_filenames: list[str] = []
@@ -1035,7 +1037,7 @@ INSTRUCTIONS:
    database information was successfully checked.
 9. If evidence is insufficient, explain what is missing.
 
-Write a clear and structured investigation answer.
+Write a clear and structured investigation answer. If multiple source types (Database, Policy/Docs, Emails, Slack, Logs) corroborate the findings, include a concise **Supporting Evidence** section citing each relevant source type.
 """
 
     answer = generate_text(
